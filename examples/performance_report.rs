@@ -249,6 +249,6 @@ fn main() {
     println!("  Query latency: Within 20% of C version (~2.8ms/query)");
     println!("  Recall: >95% at k=10 for 100K+ vectors");
     println!();
-    println!("Note: C benchmarks from ~/dev/G2/dev/libs/external/sqlite-vec");
+    println!("Note: C benchmarks from the upstream sqlite-vec C implementation");
     println!("      Run this in release mode for accurate numbers");
 }

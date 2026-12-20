@@ -14,7 +14,7 @@ The rusqlite fork's `rusqlite_extension_init2()` function performs overly strict
 
 ## Fix
 
-Modified `/home/parallels/.cargo/git/checkouts/rusqlite-96d599330613ead4/dfba8b0/libsqlite3-sys/sqlite3/bindgen_bundled_version_ext.rs`:
+Modified `~/.cargo/git/checkouts/rusqlite-<hash>/<rev>/libsqlite3-sys/sqlite3/bindgen_bundled_version_ext.rs`:
 
 Changed the version check from:
 ```rust
@@ -44,7 +44,7 @@ if version < MIN_REQUIRED_VERSION {
 
 ## Files Modified
 
-1. **rusqlite fork (git checkout):** `/home/parallels/.cargo/git/checkouts/rusqlite-96d599330613ead4/dfba8b0/libsqlite3-sys/sqlite3/bindgen_bundled_version_ext.rs`
+1. **rusqlite fork (git checkout):** `~/.cargo/git/checkouts/rusqlite-<hash>/<rev>/libsqlite3-sys/sqlite3/bindgen_bundled_version_ext.rs`
    - Line 6897: Changed version check from `SQLITE_VERSION_NUMBER > version` to `version < MIN_REQUIRED_VERSION`
    - Added MIN_REQUIRED_VERSION constant (3044000)
 
@@ -65,7 +65,7 @@ This patch should be submitted to the rusqlite fork maintainer (brianmacy/rusqli
 ## Note
 
 The cargo git checkout is at:
-- `/home/parallels/.cargo/git/checkouts/rusqlite-96d599330613ead4/dfba8b0/`
+- `~/.cargo/git/checkouts/rusqlite-<hash>/<rev>/`
 - This directory contains the forked rusqlite from https://github.com/brianmacy/rusqlite (branch: custom-vtab-features)
 - The patch is applied to the checkout, not the original repository
 - Future `cargo clean` may require re-applying this patch
