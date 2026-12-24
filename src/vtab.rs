@@ -5,7 +5,7 @@ use crate::distance::DistanceMetric;
 use crate::error::{Error, Result};
 use crate::hnsw::{self, HnswMetadata};
 use crate::shadow;
-use crate::sql_name::{checked, column_name};
+use crate::sql_name::{checked, index_name};
 use crate::vector::{IndexQuantization, Vector, VectorType};
 use rusqlite::vtab::{
     Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection,
@@ -886,10 +886,6 @@ impl Vec0Tab {
             }
         }
 
-        for column in &mut columns {
-            column.name = column_name(&column.name)?.to_string();
-        }
-
         Ok((schema_name, table_name, columns, index_type))
     }
 }
@@ -908,7 +904,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             .map(|arg| std::str::from_utf8(arg).unwrap_or(""))
             .collect();
 
-        let (schema_name, table_name, columns, index_type) = Self::parse_create_args(&args_str)
+        let (schema_name, table_name, mut columns, index_type) = Self::parse_create_args(&args_str)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
         // Build CREATE TABLE statement for SQLite
@@ -917,7 +913,8 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             if i > 0 {
                 sql.push_str(", ");
             }
-            sql.push_str(&format!("\"{}\"", col.name));
+            // As written, quotes included; SQLite only parses this statement
+            sql.push_str(&col.name);
             match &col.col_type {
                 ColumnType::Vector { .. } => sql.push_str(" BLOB"),
                 ColumnType::PartitionKey => sql.push_str(" INTEGER"),
@@ -928,6 +925,15 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
         // Add hidden columns for KNN queries
         sql.push_str(", distance REAL HIDDEN, k INTEGER HIDDEN");
         sql.push(')');
+
+        // Only vector columns have tables named after them
+        for column in &mut columns {
+            if matches!(column.col_type, ColumnType::Vector { .. }) {
+                column.name = index_name(&column.name)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
+                    .to_string();
+            }
+        }
 
         // SAFETY: Store the database handle for later operations
         let db_handle = unsafe { db.handle() };
@@ -1281,13 +1287,12 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             if let ColumnType::Vector { .. } = col.col_type {
                 // Check if HNSW shadow tables exist
                 let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col.name);
-                let count_query = format!(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{}'",
-                    nodes_table
-                );
-
                 let table_exists: bool = conn
-                    .query_row(&count_query, [], |row| row.get::<_, i64>(0))
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                        [&nodes_table],
+                        |row| row.get::<_, i64>(0),
+                    )
                     .map(|count| count > 0)
                     .unwrap_or(false);
 

@@ -13,11 +13,13 @@ pub(crate) fn checked(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// A column name as written in the table definition, without the quotes around it (`"a"`, `'a'`, `` `a` `` or `[a]`).
-pub(crate) fn column_name(written: &str) -> Result<&str> {
-    let inner = [('"', '"'), ('\'', '\''), ('`', '`'), ('[', ']')]
-        .iter()
-        .find_map(|(open, close)| written.strip_prefix(*open)?.strip_suffix(*close));
+/// The part of the index table names that comes from a vector column, written as in the table definition.
+///
+/// `"a"` gives `a`. Other quotes stay (`[a]`), because the index tables of existing databases have them in their names.
+pub(crate) fn index_name(written: &str) -> Result<&str> {
+    let inner = written
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'));
     checked(inner.unwrap_or(written))
 }
 
@@ -26,12 +28,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn column_name_drops_the_quotes_around_it() {
-        for written in ["a", "\"a\"", "'a'", "`a`", "[a]"] {
-            assert_eq!(column_name(written).unwrap(), "a", "{written}");
+    fn index_name_drops_only_double_quotes_around_it() {
+        for (written, expected) in [("a", "a"), ("\"a\"", "a"), ("[a]", "[a]"), ("`a`", "`a`")] {
+            assert_eq!(index_name(written).unwrap(), expected);
         }
-        for written in ["\"a", "a\"b", "\"a\"\"b\"", "a\"AS\""] {
-            assert!(column_name(written).is_err(), "{written}");
+        for written in ["\"", "\"a", "a\"b", "\"a\"\"b\"", "a\"AS\""] {
+            assert!(index_name(written).is_err(), "{written}");
         }
     }
 }

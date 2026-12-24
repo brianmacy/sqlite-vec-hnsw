@@ -137,3 +137,83 @@ fn a_malformed_vector_column_is_an_error() {
         assert!(created.is_err(), "{column}");
     }
 }
+
+#[test]
+fn a_quote_in_a_table_name_does_not_run_in_the_integrity_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = connection(&dir.path().join("docs.db"));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    db.create_scalar_function(
+        "injected",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |_| Ok(counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64),
+    )
+    .unwrap();
+    db.execute_batch(
+        r#"CREATE VIRTUAL TABLE "x' OR (SELECT injected()) --" USING vec0(vec float[3])"#,
+    )
+    .unwrap();
+    db.query_row("PRAGMA integrity_check", [], |_| Ok(()))
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// Tables created by earlier versions: the index tables carry the name as it was written.
+#[test]
+fn index_tables_keep_the_column_name_as_written() {
+    for (column, index_table) in [
+        ("vec", "docs_vec_hnsw_nodes"),
+        ("[vec]", "docs_[vec]_hnsw_nodes"),
+        ("`vec`", "docs_`vec`_hnsw_nodes"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connection(&dir.path().join("docs.db"));
+        db.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE docs USING vec0({column} float[3] hnsw())"
+        ))
+        .unwrap();
+        let found: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = ?",
+                [index_table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "{index_table}");
+    }
+}
+
+#[test]
+fn text_columns_and_options_are_read_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = connection(&dir.path().join("docs.db"));
+    db.execute_batch(r#"CREATE VIRTUAL TABLE docs USING vec0(vec float[3], "a""b" TEXT)"#)
+        .unwrap();
+    db.query_row(r#"SELECT count("a""b") FROM docs"#, [], |_| Ok(()))
+        .unwrap();
+    let option = db.execute_batch("CREATE VIRTUAL TABLE o USING vec0(v float[3], chunk_size=32)");
+    assert!(option.is_err());
+}
+
+#[test]
+fn a_crafted_index_size_does_not_end_the_process() {
+    for (column, value) in [
+        ("num_nodes", -1),
+        ("num_nodes", i32::MAX),
+        ("ef_search", i32::MAX),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connection(&dir.path().join("docs.db"));
+        db.execute_batch("CREATE VIRTUAL TABLE docs USING vec0(vec float[3] hnsw())")
+            .unwrap();
+        insert(&db, 1, [1.0, 0.0, 0.0]);
+        db.execute(
+            &format!("UPDATE docs_vec_hnsw_meta SET {column} = {value}"),
+            [],
+        )
+        .unwrap();
+        assert_eq!(nearest(&db).unwrap(), 1, "{column} = {value}");
+    }
+}

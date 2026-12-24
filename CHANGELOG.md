@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- A quote inside a table or column name in the database file, or in a `vec_rebuild_hnsw` argument, is now an error. It
-  could end the name and let the rest run as SQL.
+- A name in the database file can no longer run as SQL. A double quote inside the name of a table or vector column, or
+  in a `vec_rebuild_hnsw` argument, is an error, also for an existing table. The integrity check binds the table name.
+- A wrong index size in the database file no longer ends the process when it is searched.
 - `vec_rebuild_hnsw` only runs when called directly; SQLite refuses it inside views and triggers.
 - Lock-only bump to `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).
 
