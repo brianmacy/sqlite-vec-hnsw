@@ -2,6 +2,7 @@
 
 use crate::distance::{DistanceMetric, distance};
 use crate::error::{Error, Result};
+use crate::sql_name::checked;
 use crate::vector::{Vector, VectorType};
 use rusqlite::Connection;
 use rusqlite::functions::{Context, FunctionFlags};
@@ -437,7 +438,8 @@ fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
     db.create_scalar_function(
         "vec_rebuild_hnsw",
         -1, // Variable number of arguments (2 or 4)
-        FunctionFlags::SQLITE_UTF8,
+        // Only when called directly, never from a view or trigger that came with the database file.
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
         |ctx| -> rusqlite::Result<String> {
             let argc = ctx.len();
             if argc != 2 && argc != 4 {
@@ -448,6 +450,9 @@ fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
 
             let table_name = ctx.get::<String>(0)?;
             let column_name = ctx.get::<String>(1)?;
+            for name in [&table_name, &column_name] {
+                checked(name).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            }
 
             let (new_m, new_ef_construction) = if argc == 4 {
                 let m = ctx.get::<i32>(2)?;

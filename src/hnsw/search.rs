@@ -334,6 +334,10 @@ pub fn search_hnsw(
         .collect())
 }
 
+/// Most results to reserve memory for in advance. The size can come from the database file, and may be wrong; larger
+/// searches still work, their memory only grows as needed.
+const MAX_RESERVED_RESULTS: usize = 1 << 16;
+
 /// Search a single layer for nearest neighbors
 ///
 /// This is the core HNSW search algorithm at one layer
@@ -345,14 +349,16 @@ pub fn search_layer(
 ) -> Result<Vec<(i64, f32)>> {
     // Use HybridVisited for ~100x faster lookups with dense rowids
     // Capacity is num_nodes + 1 to handle rowids 1..num_nodes
-    let visited_capacity = (ctx.metadata.num_nodes as usize)
+    let reserved_results = ef.min(MAX_RESERVED_RESULTS);
+    let visited_capacity = usize::try_from(ctx.metadata.num_nodes)
+        .unwrap_or(0)
         .saturating_add(1)
-        .max(ef * 10);
+        .max(reserved_results * 10);
     let mut visited = HybridVisited::new(visited_capacity);
     // candidates: min-heap - we explore closest candidates first
-    let mut candidates: BinaryHeap<MinCandidate> = BinaryHeap::with_capacity(ef * 2);
+    let mut candidates: BinaryHeap<MinCandidate> = BinaryHeap::with_capacity(reserved_results * 2);
     // results: max-heap - peek() gives us the worst (farthest) result for termination check
-    let mut results: BinaryHeap<MaxCandidate> = BinaryHeap::with_capacity(ef + 1);
+    let mut results: BinaryHeap<MaxCandidate> = BinaryHeap::with_capacity(reserved_results + 1);
 
     // Get entry point node
     let cached_node_stmt = ctx.stmt_cache.and_then(|c| c.get_node_data);

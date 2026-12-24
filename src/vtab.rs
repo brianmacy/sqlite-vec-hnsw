@@ -5,6 +5,7 @@ use crate::distance::DistanceMetric;
 use crate::error::{Error, Result};
 use crate::hnsw::{self, HnswMetadata};
 use crate::shadow;
+use crate::sql_name::{checked, index_name};
 use crate::vector::{IndexQuantization, Vector, VectorType};
 use rusqlite::vtab::{
     Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection,
@@ -669,7 +670,7 @@ fn normalize_sql_type(type_spec: &str) -> String {
 /// Uses manual parsing with balanced parentheses matching (no regex dependency).
 fn extract_hnsw_clause(arg: &str) -> (String, Option<String>) {
     // Case-insensitive search for "hnsw("
-    let lower = arg.to_lowercase();
+    let lower = arg.to_ascii_lowercase(); // keeps every byte position
     let Some(start) = lower.find("hnsw(") else {
         return (arg.to_string(), None);
     };
@@ -718,8 +719,8 @@ impl Vec0Tab {
         // args[2] = table name
         // args[3..] = column definitions and options
 
-        let schema_name = args.get(1).unwrap_or(&"main").to_string();
-        let table_name = args.get(2).unwrap_or(&"vec_table").to_string();
+        let schema_name = checked(args.get(1).unwrap_or(&"main"))?.to_string();
+        let table_name = checked(args.get(2).unwrap_or(&"vec_table"))?.to_string();
 
         // Skip module name, schema, and table name
         for arg in args.iter().skip(3) {
@@ -767,7 +768,8 @@ impl Vec0Tab {
                 // Check for vector type with dimensions: float[768]
                 if let Some(bracket_pos) = type_spec.find('[') {
                     let vec_type_str = &type_spec[..bracket_pos];
-                    let dims_str = &type_spec[bracket_pos + 1..type_spec.len() - 1];
+                    let dims_str = &type_spec[bracket_pos + 1..];
+                    let dims_str = dims_str.strip_suffix(']').unwrap_or(dims_str);
 
                     let vec_type = VectorType::from_str(vec_type_str)?;
                     let dimensions: usize = dims_str.parse().map_err(|_| {
@@ -902,7 +904,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             .map(|arg| std::str::from_utf8(arg).unwrap_or(""))
             .collect();
 
-        let (schema_name, table_name, columns, index_type) = Self::parse_create_args(&args_str)
+        let (schema_name, table_name, mut columns, index_type) = Self::parse_create_args(&args_str)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
         // Build CREATE TABLE statement for SQLite
@@ -911,6 +913,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             if i > 0 {
                 sql.push_str(", ");
             }
+            // As written, quotes included; SQLite only parses this statement
             sql.push_str(&col.name);
             match &col.col_type {
                 ColumnType::Vector { .. } => sql.push_str(" BLOB"),
@@ -922,6 +925,15 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
         // Add hidden columns for KNN queries
         sql.push_str(", distance REAL HIDDEN, k INTEGER HIDDEN");
         sql.push(')');
+
+        // Only vector columns have tables named after them
+        for column in &mut columns {
+            if matches!(column.col_type, ColumnType::Vector { .. }) {
+                column.name = index_name(&column.name)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
+                    .to_string();
+            }
+        }
 
         // SAFETY: Store the database handle for later operations
         let db_handle = unsafe { db.handle() };
@@ -1275,13 +1287,12 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             if let ColumnType::Vector { .. } = col.col_type {
                 // Check if HNSW shadow tables exist
                 let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col.name);
-                let count_query = format!(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{}'",
-                    nodes_table
-                );
-
                 let table_exists: bool = conn
-                    .query_row(&count_query, [], |row| row.get::<_, i64>(0))
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                        [&nodes_table],
+                        |row| row.get::<_, i64>(0),
+                    )
                     .map(|count| count > 0)
                     .unwrap_or(false);
 
