@@ -9,7 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A quote inside a table or column name in the database file, or in a `vec_rebuild_hnsw` argument, is now an error. It
+  could end the name and let the rest run as SQL.
+- `vec_rebuild_hnsw` only runs when called directly; SQLite refuses it inside views and triggers.
 - Lock-only bump to `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).
+
+### Fixed
+
+- A malformed vector column (`float[ 3]`) in a table definition is an error. It ended the process.
+- A quoted column name (`"vec" float[3] hnsw()`) works with an HNSW index. It gave a syntax error.
 
 ### Changed
 - **Supply chain (cargo-vet):** imports the Actix, Ariel OS, Bytecode Alliance, Embark, Fermyon, Google, ISRG, Mozilla and Zcash audit sets and trusts reputable publishers (evidence in each entry's notes); exemptions 123 -> 25, each with a notes line.

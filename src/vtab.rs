@@ -5,6 +5,7 @@ use crate::distance::DistanceMetric;
 use crate::error::{Error, Result};
 use crate::hnsw::{self, HnswMetadata};
 use crate::shadow;
+use crate::sql_name::{checked, column_name};
 use crate::vector::{IndexQuantization, Vector, VectorType};
 use rusqlite::vtab::{
     Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection,
@@ -669,7 +670,7 @@ fn normalize_sql_type(type_spec: &str) -> String {
 /// Uses manual parsing with balanced parentheses matching (no regex dependency).
 fn extract_hnsw_clause(arg: &str) -> (String, Option<String>) {
     // Case-insensitive search for "hnsw("
-    let lower = arg.to_lowercase();
+    let lower = arg.to_ascii_lowercase(); // keeps every byte position
     let Some(start) = lower.find("hnsw(") else {
         return (arg.to_string(), None);
     };
@@ -718,8 +719,8 @@ impl Vec0Tab {
         // args[2] = table name
         // args[3..] = column definitions and options
 
-        let schema_name = args.get(1).unwrap_or(&"main").to_string();
-        let table_name = args.get(2).unwrap_or(&"vec_table").to_string();
+        let schema_name = checked(args.get(1).unwrap_or(&"main"))?.to_string();
+        let table_name = checked(args.get(2).unwrap_or(&"vec_table"))?.to_string();
 
         // Skip module name, schema, and table name
         for arg in args.iter().skip(3) {
@@ -767,7 +768,8 @@ impl Vec0Tab {
                 // Check for vector type with dimensions: float[768]
                 if let Some(bracket_pos) = type_spec.find('[') {
                     let vec_type_str = &type_spec[..bracket_pos];
-                    let dims_str = &type_spec[bracket_pos + 1..type_spec.len() - 1];
+                    let dims_str = &type_spec[bracket_pos + 1..];
+                    let dims_str = dims_str.strip_suffix(']').unwrap_or(dims_str);
 
                     let vec_type = VectorType::from_str(vec_type_str)?;
                     let dimensions: usize = dims_str.parse().map_err(|_| {
@@ -884,6 +886,10 @@ impl Vec0Tab {
             }
         }
 
+        for column in &mut columns {
+            column.name = column_name(&column.name)?.to_string();
+        }
+
         Ok((schema_name, table_name, columns, index_type))
     }
 }
@@ -911,7 +917,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             if i > 0 {
                 sql.push_str(", ");
             }
-            sql.push_str(&col.name);
+            sql.push_str(&format!("\"{}\"", col.name));
             match &col.col_type {
                 ColumnType::Vector { .. } => sql.push_str(" BLOB"),
                 ColumnType::PartitionKey => sql.push_str(" INTEGER"),

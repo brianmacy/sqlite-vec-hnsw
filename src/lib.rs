@@ -9,6 +9,7 @@ pub mod error;
 pub mod hnsw;
 pub mod shadow;
 pub mod sql_functions;
+mod sql_name;
 pub mod vector;
 pub mod vtab;
 
