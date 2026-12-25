@@ -7,6 +7,7 @@
 //! - Measuring search performance
 
 use rusqlite::Connection;
+use sqlite_vec_hnsw::IndexTables;
 use sqlite_vec_hnsw::distance::DistanceMetric;
 use sqlite_vec_hnsw::hnsw::{HnswMetadata, search};
 use sqlite_vec_hnsw::vector::{Vector, VectorType};
@@ -86,8 +87,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n🎯 Query vector: cluster pattern ≈ 5.0");
 
     // Load HNSW metadata
-    let metadata = HnswMetadata::load_from_db(&db, "embeddings", "vector")?
-        .expect("HNSW metadata should exist");
+    let index = IndexTables::new("main", "embeddings", "vector");
+    let metadata = HnswMetadata::load_from_db(&db, &index)?.expect("HNSW metadata should exist");
 
     println!("\n📊 HNSW Index Info:");
     println!("  Nodes: {}", metadata.num_nodes);
@@ -107,8 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let results = search::search_hnsw(
         &db,
         &metadata,
-        "embeddings",
-        "vector",
+        &index,
         &query_bytes,
         k,
         None, // Use default ef_search from metadata

@@ -3,8 +3,7 @@
 use crate::distance::{DistanceMetric, distance};
 use crate::error::{Error, Result};
 use crate::hnsw::HnswParams;
-use crate::hnsw::rebuild::clear_hnsw_tables_internal;
-use crate::sql_name::checked;
+use crate::sql_name::{IndexTables, checked, qualified};
 use crate::vector::{Vector, VectorType};
 use rusqlite::Connection;
 use rusqlite::functions::{Context, FunctionFlags};
@@ -465,6 +464,31 @@ fn all_or_nothing<T>(
     Err(error)
 }
 
+/// The database that has this table: `main` first, then `temp` and the attached ones.
+fn schema_of(conn: &Connection, table_name: &str) -> rusqlite::Result<String> {
+    let schemas: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_database_list ORDER BY seq")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    // No vec0 table can be created in a database with another name
+    for schema in schemas.into_iter().filter(|name| checked(name).is_ok()) {
+        let tables = qualified(&schema, "sqlite_master");
+        let found: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {tables} WHERE type = 'table' AND name = ? COLLATE NOCASE)"
+            ),
+            [table_name],
+            |row| row.get(0),
+        )?;
+        if found {
+            return Ok(schema);
+        }
+    }
+    Err(rusqlite::Error::UserFunctionError(
+        format!("no such table: {table_name}").into(),
+    ))
+}
+
 /// Rebuild an index by adding every vector to it again. Returns how many there were.
 fn rebuild_hnsw(
     conn: &Connection,
@@ -473,6 +497,8 @@ fn rebuild_hnsw(
     new_m: Option<i32>,
     new_ef_construction: Option<i32>,
 ) -> rusqlite::Result<usize> {
+    let schema = schema_of(conn, table_name)?;
+    let IndexTables { meta, nodes, edges } = IndexTables::new(&schema, table_name, column_name);
     let mut settings = vec![
         "entry_point_rowid = -1".to_string(),
         "entry_point_level = -1".to_string(),
@@ -488,18 +514,16 @@ fn rebuild_hnsw(
         settings.push(format!("ef_construction = {}", ef));
     }
     let settings = settings.join(", ");
-    conn.execute(
-        &format!("UPDATE \"{table_name}_{column_name}_hnsw_meta\" SET {settings} WHERE id = 1"),
-        [],
-    )?;
-    clear_hnsw_tables_internal(conn, table_name, column_name)
-        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+    conn.execute_batch(&format!(
+        "UPDATE {meta} SET {settings} WHERE id = 1; DELETE FROM {nodes}; DELETE FROM {edges};"
+    ))?;
 
     // Writing a vector, even the same one, adds it to the index. No temporary table: SQLite refuses to drop one while
     // another statement on the connection is reading.
+    let table = qualified(&schema, table_name);
     conn.execute(
         &format!(
-            "UPDATE \"{table_name}\" SET \"{column_name}\" = \"{column_name}\" WHERE \"{column_name}\" IS NOT NULL"
+            "UPDATE {table} SET \"{column_name}\" = \"{column_name}\" WHERE \"{column_name}\" IS NOT NULL"
         ),
         [],
     )

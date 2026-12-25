@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The index of a table in an attached database, or of a temporary table, is in the database of that table. It was
+  created in `main`: two tables with the same name shared one index, dropping one removed the index of the other, and
+  the file had no index when it was opened by itself. An index that is still in `main` is not used; run
+  `vec_rebuild_hnsw` on the table, and drop the old `<table>_<column>_hnsw_*` tables in `main` if no table there uses
+  them.
+- `vec_rebuild_hnsw` works on tables in attached databases, on the one in `main` when several have the name.
+- `DROP TABLE` reports an error when it cannot remove the tables behind it. It left them there.
 - A damaged database file gives an error. An index vector of the wrong length, or an index with impossible settings,
   ended the process or searched without end. A panic in the table code is an error too, instead of ending the process.
 - Exact search on an `int8` column without an index ended the process, also with valid data. It read every column as
@@ -33,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quoted column name (`"vec" float[3] hnsw()`) works with an HNSW index. It gave a syntax error.
 
 ### Changed
+- `CREATE VIRTUAL TABLE` fails when index tables with the same names already exist, as it does for the other tables
+  behind it. It tried to use them.
+- Rust API: functions on an index take an `IndexTables` instead of a table and a column name. Unused parts are gone,
+  among them `hnsw::rebuild`; use the SQL function `vec_rebuild_hnsw`.
 - **Supply chain (cargo-vet):** imports the Actix, Ariel OS, Bytecode Alliance, Embark, Fermyon, Google, ISRG, Mozilla and Zcash audit sets and trusts reputable publishers (evidence in each entry's notes); exemptions 123 -> 25, each with a notes line.
 
 ## [0.4.0] - 2026-01-30

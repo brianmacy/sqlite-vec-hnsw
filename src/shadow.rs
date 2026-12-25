@@ -8,10 +8,8 @@
 //! - {table}_{column}_hnsw_edges: HNSW graph edges
 
 use crate::error::{Error, Result};
-use rusqlite::{Connection, OptionalExtension, ffi};
-use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
-use std::ptr;
+use crate::sql_name::{IndexTables, qualified};
+use rusqlite::{Connection, OptionalExtension};
 
 /// Definition of a vector column for the _data table
 #[derive(Debug, Clone)]
@@ -36,65 +34,6 @@ pub struct ShadowTablesConfig {
     pub data_columns: Vec<DataColumnDef>,
 }
 
-/// Drop all shadow tables for a vec0 virtual table (cleanup before creation)
-///
-/// # Safety
-/// This function must be called with a valid sqlite3 database handle
-pub unsafe fn drop_shadow_tables_ffi(
-    db: *mut ffi::sqlite3,
-    schema: &str,
-    table_name: &str,
-    config: &ShadowTablesConfig,
-    vector_column_names: &[&str],
-) -> Result<()> {
-    // Build list of all possible shadow tables (old and new schema)
-    let mut tables_to_drop = vec![
-        // New unified schema
-        format!("\"{}\".\"{}_data\"", schema, table_name),
-        format!("\"{}\".\"{}_info\"", schema, table_name),
-        // Old chunked schema (for migration)
-        format!("\"{}\".\"{}_chunks\"", schema, table_name),
-        format!("\"{}\".\"{}_rowids\"", schema, table_name),
-        format!("\"{}\".\"{}_auxiliary\"", schema, table_name),
-    ];
-
-    // Old vector chunk tables (for migration)
-    for i in 0..config.vector_columns.len().max(4) {
-        tables_to_drop.push(format!(
-            "\"{}\".\"{}_vector_chunks{:02}\"",
-            schema, table_name, i
-        ));
-    }
-
-    // Old metadata tables (for migration)
-    for i in 0..16 {
-        tables_to_drop.push(format!(
-            "\"{}\".\"{}_metadatachunks{:02}\"",
-            schema, table_name, i
-        ));
-        tables_to_drop.push(format!(
-            "\"{}\".\"{}_metadatatext{:02}\"",
-            schema, table_name, i
-        ));
-    }
-
-    // HNSW tables for each vector column
-    for col_name in vector_column_names {
-        tables_to_drop.push(format!("\"{}_{}_hnsw_meta\"", table_name, col_name));
-        tables_to_drop.push(format!("\"{}_{}_hnsw_nodes\"", table_name, col_name));
-        tables_to_drop.push(format!("\"{}_{}_hnsw_edges\"", table_name, col_name));
-    }
-
-    // Drop each table (ignore errors - table may not exist)
-    for table in tables_to_drop {
-        let drop_sql = format!("DROP TABLE IF EXISTS {}", table);
-        // SAFETY: db is a valid sqlite3 handle passed to this unsafe function
-        let _ = unsafe { execute_sql_ffi(db, &drop_sql) };
-    }
-
-    Ok(())
-}
-
 /// Create all shadow tables for a vec0 virtual table
 ///
 /// # Arguments
@@ -108,95 +47,48 @@ pub fn create_shadow_tables(
     table_name: &str,
     config: &ShadowTablesConfig,
 ) -> Result<()> {
-    // Create unified _data table for ALL columns (vectors + non-vectors)
-    // Schema: (rowid INTEGER PRIMARY KEY, vec00 BLOB, vec01 BLOB, ..., col00 TYPE, col01 TYPE, ...)
-    let mut data_sql = format!(
-        "CREATE TABLE \"{}\".\"{}_data\" (rowid INTEGER PRIMARY KEY",
-        schema, table_name
-    );
-
-    // Add vector columns (stored as BLOB)
+    // One _data table for all columns: (rowid, vec00, vec01, ..., col00, col01, ...)
+    let mut columns = String::from("rowid INTEGER PRIMARY KEY");
     for i in 0..config.vector_columns.len() {
-        data_sql.push_str(&format!(", vec{:02} BLOB", i));
+        columns.push_str(&format!(", vec{i:02} BLOB"));
     }
-
-    // Add non-vector columns with their types
     for (i, col) in config.data_columns.iter().enumerate() {
-        data_sql.push_str(&format!(", col{:02} {}", i, col.col_type));
+        columns.push_str(&format!(", col{i:02} {}", col.col_type));
     }
-    data_sql.push_str(");");
-
-    db.execute(&data_sql, []).map_err(Error::Sqlite)?;
-
-    // Create _info shadow table (stores version metadata)
-    let info_sql = format!(
-        "CREATE TABLE \"{}\".\"{}_info\" (\
-         key TEXT PRIMARY KEY, \
-         value\
-         );",
-        schema, table_name
-    );
-    db.execute(&info_sql, []).map_err(Error::Sqlite)?;
-
-    // Populate _info table with version information
-    db.execute(
-        &format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION', '0.2.0')",
-            schema, table_name
-        ),
-        [],
-    )
-    .map_err(Error::Sqlite)?;
-    db.execute(
-        &format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION_MAJOR', 0)",
-            schema, table_name
-        ),
-        [],
-    )
-    .map_err(Error::Sqlite)?;
-    db.execute(
-        &format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION_MINOR', 2)",
-            schema, table_name
-        ),
-        [],
-    )
-    .map_err(Error::Sqlite)?;
-    db.execute(
-        &format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION_PATCH', 0)",
-            schema, table_name
-        ),
-        [],
-    )
-    .map_err(Error::Sqlite)?;
-    db.execute(
-        &format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('STORAGE_SCHEMA', 'unified')",
-            schema, table_name
-        ),
-        [],
-    )
-    .map_err(Error::Sqlite)?;
-
+    let data = qualified(schema, &format!("{table_name}_data"));
+    // Version of the table layout
+    let info = qualified(schema, &format!("{table_name}_info"));
+    db.execute_batch(&format!(
+        "CREATE TABLE {data} ({columns});
+         CREATE TABLE {info} (key TEXT PRIMARY KEY, value);
+         INSERT INTO {info} (key, value) VALUES
+             ('CREATE_VERSION', '0.2.0'),
+             ('CREATE_VERSION_MAJOR', 0),
+             ('CREATE_VERSION_MINOR', 2),
+             ('CREATE_VERSION_PATCH', 0),
+             ('STORAGE_SCHEMA', 'unified');"
+    ))?;
     Ok(())
 }
 
-/// Create HNSW shadow tables for a vector column
+/// Create the tables of one index, without settings.
 ///
-/// # Arguments
-/// * `db` - Database connection
-/// * `table_name` - Name of the virtual table
-/// * `column_name` - Name of the vector column
-pub fn create_hnsw_shadow_tables(
-    db: &Connection,
-    table_name: &str,
-    column_name: &str,
-) -> Result<()> {
-    // Create metadata table (single row schema - much simpler than key-value)
-    let meta_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_meta\" (\
+/// An error if one of them is there already: what it holds is not about the rows of the new table.
+pub fn create_index_tables(db: &Connection, tables: &IndexTables) -> Result<()> {
+    create_index_tables_if(db, tables, "")
+}
+
+/// Create the tables of one index that are missing.
+pub fn create_missing_index_tables(db: &Connection, tables: &IndexTables) -> Result<()> {
+    create_index_tables_if(db, tables, "IF NOT EXISTS")
+}
+
+fn create_index_tables_if(db: &Connection, tables: &IndexTables, condition: &str) -> Result<()> {
+    let IndexTables { meta, nodes, edges } = tables;
+    // The primary key of the edges is also their storage order, so that the links of a node are together. The distance
+    // saves reading vectors when links are pruned.
+    db.execute_batch(&format!(
+        "CREATE TABLE {condition} {meta} (\
          id INTEGER PRIMARY KEY CHECK (id = 1), \
          m INTEGER NOT NULL DEFAULT 32, \
          max_m0 INTEGER NOT NULL DEFAULT 64, \
@@ -214,390 +106,21 @@ pub fn create_hnsw_shadow_tables(
          hnsw_version INTEGER NOT NULL DEFAULT 1, \
          index_quantization TEXT NOT NULL DEFAULT 'none', \
          normalize_vectors INTEGER NOT NULL DEFAULT 1\
-         )",
-        table_name, column_name
-    );
-    db.execute(&meta_sql, []).map_err(Error::Sqlite)?;
-
-    // Insert default metadata row (uses all defaults)
-    let insert_meta_sql = format!(
-        "INSERT OR IGNORE INTO \"{}_{}_hnsw_meta\" (id) VALUES (1)",
-        table_name, column_name
-    );
-    db.execute(&insert_meta_sql, []).map_err(Error::Sqlite)?;
-
-    // Create nodes table
-    let nodes_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_nodes\" (\
+         );
+         CREATE TABLE {condition} {nodes} (\
          rowid INTEGER PRIMARY KEY, \
          level INTEGER NOT NULL, \
          vector BLOB, \
          created_at INTEGER DEFAULT (unixepoch())\
-         )",
-        table_name, column_name
-    );
-    db.execute(&nodes_sql, []).map_err(Error::Sqlite)?;
-
-    // Create edges table - WITHOUT ROWID clusters edges by (from_rowid, level)
-    // for efficient neighbor lookups. No separate index needed.
-    // Distance column enables O(1) prune without vector fetching.
-    let edges_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_edges\" (\
+         );
+         CREATE TABLE {condition} {edges} (\
          from_rowid INTEGER NOT NULL, \
          to_rowid INTEGER NOT NULL, \
          level INTEGER NOT NULL, \
          distance REAL NOT NULL DEFAULT 0.0, \
          PRIMARY KEY (from_rowid, level, to_rowid)\
-         ) WITHOUT ROWID",
-        table_name, column_name
-    );
-    db.execute(&edges_sql, []).map_err(Error::Sqlite)?;
-
-    Ok(())
-}
-
-/// Execute SQL using raw FFI
-unsafe fn execute_sql_ffi(db: *mut ffi::sqlite3, sql: &str) -> Result<()> {
-    let c_sql =
-        CString::new(sql).map_err(|e| Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-    let mut err_msg: *mut c_char = ptr::null_mut();
-
-    // SAFETY: We're calling sqlite3_exec with a valid database handle and SQL string
-    let rc = unsafe { ffi::sqlite3_exec(db, c_sql.as_ptr(), None, ptr::null_mut(), &mut err_msg) };
-
-    if rc != ffi::SQLITE_OK {
-        let error = if !err_msg.is_null() {
-            // SAFETY: err_msg is valid and non-null
-            let err_str = unsafe { CStr::from_ptr(err_msg).to_string_lossy().to_string() };
-            // SAFETY: Free the error message allocated by SQLite
-            unsafe {
-                ffi::sqlite3_free(err_msg as *mut _);
-            }
-            Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                Some(err_str),
-            ))
-        } else {
-            Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            ))
-        };
-        return Err(error);
-    }
-
-    Ok(())
-}
-
-/// Create all shadow tables using raw FFI (for use in virtual table creation)
-///
-/// # Safety
-/// This function must be called with a valid sqlite3 database handle
-pub unsafe fn create_shadow_tables_ffi(
-    db: *mut ffi::sqlite3,
-    schema: &str,
-    table_name: &str,
-    config: &ShadowTablesConfig,
-) -> Result<()> {
-    // Create unified _data table for ALL columns (vectors + non-vectors)
-    let mut data_sql = format!(
-        "CREATE TABLE \"{}\".\"{}_data\" (rowid INTEGER PRIMARY KEY",
-        schema, table_name
-    );
-
-    // Add vector columns (stored as BLOB)
-    for i in 0..config.vector_columns.len() {
-        data_sql.push_str(&format!(", vec{:02} BLOB", i));
-    }
-
-    // Add non-vector columns with their types
-    for (i, col) in config.data_columns.iter().enumerate() {
-        data_sql.push_str(&format!(", col{:02} {}", i, col.col_type));
-    }
-    data_sql.push_str(");");
-
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &data_sql)? };
-
-    // Create _info shadow table (stores version metadata)
-    let info_sql = format!(
-        "CREATE TABLE \"{}\".\"{}_info\" (\
-         key TEXT PRIMARY KEY, \
-         value\
-         );",
-        schema, table_name
-    );
-    unsafe { execute_sql_ffi(db, &info_sql)? };
-
-    // Populate _info table with version information
-    let version_sqls = vec![
-        format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION', '0.2.0')",
-            schema, table_name
-        ),
-        format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION_MAJOR', 0)",
-            schema, table_name
-        ),
-        format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION_MINOR', 2)",
-            schema, table_name
-        ),
-        format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('CREATE_VERSION_PATCH', 0)",
-            schema, table_name
-        ),
-        format!(
-            "INSERT INTO \"{}\".\"{}_info\" (key, value) VALUES ('STORAGE_SCHEMA', 'unified')",
-            schema, table_name
-        ),
-    ];
-    for sql in version_sqls {
-        unsafe { execute_sql_ffi(db, &sql)? };
-    }
-
-    Ok(())
-}
-
-/// Create HNSW shadow tables using raw FFI
-///
-/// # Safety
-/// This function must be called with a valid sqlite3 database handle
-pub unsafe fn create_hnsw_shadow_tables_ffi(
-    db: *mut ffi::sqlite3,
-    table_name: &str,
-    column_name: &str,
-) -> Result<()> {
-    // Delegate to the new function with default metadata values
-    unsafe {
-        create_hnsw_shadow_tables_with_metadata_ffi(
-            db,
-            table_name,
-            column_name,
-            0, // dimensions (0 = unknown, will be set on first insert)
-            crate::vector::VectorType::Float32,
-            crate::distance::DistanceMetric::L2,
-            crate::vector::IndexQuantization::None,
-        )
-    }
-}
-
-/// Create HNSW shadow tables with specific metadata using raw FFI
-///
-/// # Arguments
-/// * `db` - Database handle
-/// * `table_name` - Name of the virtual table
-/// * `column_name` - Name of the vector column
-/// * `dimensions` - Vector dimensions
-/// * `element_type` - Vector element type (float32, int8, bit)
-/// * `distance_metric` - Distance metric (l2, cosine, l1)
-/// * `index_quantization` - Index quantization mode (none, int8)
-///
-/// # Safety
-/// This function must be called with a valid sqlite3 database handle
-pub unsafe fn create_hnsw_shadow_tables_with_metadata_ffi(
-    db: *mut ffi::sqlite3,
-    table_name: &str,
-    column_name: &str,
-    dimensions: i32,
-    element_type: crate::vector::VectorType,
-    distance_metric: crate::distance::DistanceMetric,
-    index_quantization: crate::vector::IndexQuantization,
-) -> Result<()> {
-    // Create metadata table (single row schema - much simpler than key-value)
-    let meta_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_meta\" (\
-         id INTEGER PRIMARY KEY CHECK (id = 1), \
-         m INTEGER NOT NULL DEFAULT 32, \
-         max_m0 INTEGER NOT NULL DEFAULT 64, \
-         ef_construction INTEGER NOT NULL DEFAULT 400, \
-         ef_search INTEGER NOT NULL DEFAULT 200, \
-         max_level INTEGER NOT NULL DEFAULT 16, \
-         level_factor REAL NOT NULL DEFAULT 0.28768207245178085, \
-         entry_point_rowid INTEGER NOT NULL DEFAULT -1, \
-         entry_point_level INTEGER NOT NULL DEFAULT -1, \
-         num_nodes INTEGER NOT NULL DEFAULT 0, \
-         dimensions INTEGER NOT NULL DEFAULT 0, \
-         element_type TEXT NOT NULL DEFAULT 'float32', \
-         distance_metric TEXT NOT NULL DEFAULT 'l2', \
-         rng_seed INTEGER NOT NULL DEFAULT 12345, \
-         hnsw_version INTEGER NOT NULL DEFAULT 1, \
-         index_quantization TEXT NOT NULL DEFAULT 'none', \
-         normalize_vectors INTEGER NOT NULL DEFAULT 1\
-         )",
-        table_name, column_name
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &meta_sql)? };
-
-    // Generate random seed for HNSW level generation
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    let random_state = RandomState::new();
-    let rng_seed = random_state.hash_one(std::time::SystemTime::now()) as i64;
-
-    // Insert metadata row with actual column values
-    // normalize_vectors is 1 (true) for cosine distance to enable L2 internal optimization
-    let normalize_vectors = if distance_metric == crate::distance::DistanceMetric::Cosine {
-        1
-    } else {
-        0
-    };
-    let insert_meta_sql = format!(
-        "INSERT OR IGNORE INTO \"{}_{}_hnsw_meta\" \
-         (id, dimensions, element_type, distance_metric, index_quantization, rng_seed, normalize_vectors) \
-         VALUES (1, {}, '{}', '{}', '{}', {}, {})",
-        table_name,
-        column_name,
-        dimensions,
-        element_type.as_str(),
-        distance_metric.as_str(),
-        index_quantization.as_str(),
-        rng_seed,
-        normalize_vectors
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &insert_meta_sql)? };
-
-    // Create nodes table
-    let nodes_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_nodes\" (\
-         rowid INTEGER PRIMARY KEY, \
-         level INTEGER NOT NULL, \
-         vector BLOB, \
-         created_at INTEGER DEFAULT (unixepoch())\
-         )",
-        table_name, column_name
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &nodes_sql)? };
-
-    // Create edges table - WITHOUT ROWID clusters edges by (from_rowid, level)
-    // for efficient neighbor lookups. No separate index needed.
-    // Distance column enables O(1) prune without vector fetching.
-    let edges_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_edges\" (\
-         from_rowid INTEGER NOT NULL, \
-         to_rowid INTEGER NOT NULL, \
-         level INTEGER NOT NULL, \
-         distance REAL NOT NULL DEFAULT 0.0, \
-         PRIMARY KEY (from_rowid, level, to_rowid)\
-         ) WITHOUT ROWID",
-        table_name, column_name
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &edges_sql)? };
-
-    Ok(())
-}
-
-/// Create HNSW shadow tables with custom parameters using raw FFI
-///
-/// Like `create_hnsw_shadow_tables_with_metadata_ffi` but allows custom M and ef_construction.
-///
-/// # Safety
-/// This function must be called with a valid sqlite3 database handle
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn create_hnsw_shadow_tables_with_params_ffi(
-    db: *mut ffi::sqlite3,
-    table_name: &str,
-    column_name: &str,
-    dimensions: i32,
-    element_type: crate::vector::VectorType,
-    distance_metric: crate::distance::DistanceMetric,
-    index_quantization: crate::vector::IndexQuantization,
-    custom_m: Option<i32>,
-    custom_ef_construction: Option<i32>,
-) -> Result<()> {
-    let m = custom_m.unwrap_or(32);
-    let max_m0 = m * 2; // Standard HNSW: max_m0 = 2*M
-    let ef_construction = custom_ef_construction.unwrap_or(400);
-
-    // Create metadata table
-    let meta_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_meta\" (\
-         id INTEGER PRIMARY KEY CHECK (id = 1), \
-         m INTEGER NOT NULL DEFAULT 32, \
-         max_m0 INTEGER NOT NULL DEFAULT 64, \
-         ef_construction INTEGER NOT NULL DEFAULT 400, \
-         ef_search INTEGER NOT NULL DEFAULT 200, \
-         max_level INTEGER NOT NULL DEFAULT 16, \
-         level_factor REAL NOT NULL DEFAULT 0.28768207245178085, \
-         entry_point_rowid INTEGER NOT NULL DEFAULT -1, \
-         entry_point_level INTEGER NOT NULL DEFAULT -1, \
-         num_nodes INTEGER NOT NULL DEFAULT 0, \
-         dimensions INTEGER NOT NULL DEFAULT 0, \
-         element_type TEXT NOT NULL DEFAULT 'float32', \
-         distance_metric TEXT NOT NULL DEFAULT 'l2', \
-         rng_seed INTEGER NOT NULL DEFAULT 12345, \
-         hnsw_version INTEGER NOT NULL DEFAULT 1, \
-         index_quantization TEXT NOT NULL DEFAULT 'none', \
-         normalize_vectors INTEGER NOT NULL DEFAULT 1\
-         )",
-        table_name, column_name
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &meta_sql)? };
-
-    // Generate random seed for HNSW level generation
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    let random_state = RandomState::new();
-    let rng_seed = random_state.hash_one(std::time::SystemTime::now()) as i64;
-
-    // Insert metadata row with custom M and ef_construction values
-    // Enable normalization for Cosine distance to use L2 internally for better performance
-    let normalize_vectors = if distance_metric == crate::distance::DistanceMetric::Cosine {
-        1
-    } else {
-        0
-    };
-    let insert_meta_sql = format!(
-        "INSERT OR IGNORE INTO \"{}_{}_hnsw_meta\" \
-         (id, m, max_m0, ef_construction, dimensions, element_type, distance_metric, index_quantization, rng_seed, normalize_vectors) \
-         VALUES (1, {}, {}, {}, {}, '{}', '{}', '{}', {}, {})",
-        table_name,
-        column_name,
-        m,
-        max_m0,
-        ef_construction,
-        dimensions,
-        element_type.as_str(),
-        distance_metric.as_str(),
-        index_quantization.as_str(),
-        rng_seed,
-        normalize_vectors
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &insert_meta_sql)? };
-
-    // Create nodes table
-    let nodes_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_nodes\" (\
-         rowid INTEGER PRIMARY KEY, \
-         level INTEGER NOT NULL, \
-         vector BLOB, \
-         created_at INTEGER DEFAULT (unixepoch())\
-         )",
-        table_name, column_name
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &nodes_sql)? };
-
-    // Create edges table with distance column for O(1) prune
-    let edges_sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{}_{}_hnsw_edges\" (\
-         from_rowid INTEGER NOT NULL, \
-         to_rowid INTEGER NOT NULL, \
-         level INTEGER NOT NULL, \
-         distance REAL NOT NULL DEFAULT 0.0, \
-         PRIMARY KEY (from_rowid, level, to_rowid)\
-         ) WITHOUT ROWID",
-        table_name, column_name
-    );
-    // SAFETY: execute_sql_ffi is called with a valid database handle
-    unsafe { execute_sql_ffi(db, &edges_sql)? };
-
+         ) WITHOUT ROWID;"
+    ))?;
     Ok(())
 }
 
@@ -679,30 +202,6 @@ pub fn insert_row(
 
     db.execute(&insert_sql, rusqlite::params_from_iter(params))
         .map_err(Error::Sqlite)?;
-
-    Ok(())
-}
-
-/// Insert a row into the unified _data table using raw FFI
-///
-/// # Safety
-/// Must be called with a valid sqlite3 database handle
-pub unsafe fn insert_row_ffi(
-    db: *mut ffi::sqlite3,
-    schema: &str,
-    table_name: &str,
-    rowid: i64,
-    vectors: &[&[u8]],
-    columns: &[rusqlite::types::Value],
-) -> Result<()> {
-    // Wrap the raw handle in a Connection for our helper functions
-    // SAFETY: We're creating a non-owning Connection from the handle
-    let conn = unsafe { Connection::from_handle(db).map_err(Error::Sqlite)? };
-
-    insert_row(&conn, schema, table_name, rowid, vectors, columns)?;
-
-    // from_handle creates non-owned connection, safe to drop
-    drop(conn);
 
     Ok(())
 }
@@ -986,7 +485,7 @@ mod tests {
     fn test_create_hnsw_shadow_tables() {
         let db = Connection::open_in_memory().unwrap();
 
-        let result = create_hnsw_shadow_tables(&db, "test_table", "embedding");
+        let result = create_index_tables(&db, &IndexTables::new("main", "test_table", "embedding"));
         assert!(result.is_ok());
 
         // Verify HNSW tables were created

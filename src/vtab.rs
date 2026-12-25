@@ -1,11 +1,11 @@
 //! Virtual table implementation for vec0
 
-use crate::connection_ext::ConnectionExt;
 use crate::distance::DistanceMetric;
 use crate::error::{Error, Result};
+use crate::hnsw::statements::HnswStmtCache;
 use crate::hnsw::{self, HnswMetadata};
 use crate::shadow;
-use crate::sql_name::{checked, index_name};
+use crate::sql_name::{IndexTables, checked, index_name, qualified};
 use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
 use rusqlite::vtab::{
     Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection,
@@ -279,349 +279,10 @@ pub enum IndexType {
     Enn,
 }
 
-/// Prepared statement cache for HNSW operations
-/// Stores raw sqlite3_stmt pointers to avoid re-preparing statements
-///
-/// In shared-cache mode, even reset prepared statements hold read locks on the schema.
-/// To support concurrent access from other connections:
-/// - After table CREATE, statements are finalized to release locks
-/// - Statements are lazily re-prepared on first actual use (INSERT/SELECT)
-/// - The `needs_prepare` flag tracks when re-preparation is needed
-struct HnswStmtCache {
-    get_node_data: *mut ffi::sqlite3_stmt,
-    get_node_level: *mut ffi::sqlite3_stmt,
-    get_edges: *mut ffi::sqlite3_stmt,
-    /// Fetches edges WITH stored distances for O(1) prune operations
-    get_edges_with_dist: *mut ffi::sqlite3_stmt,
-    insert_node: *mut ffi::sqlite3_stmt,
-    insert_edge: *mut ffi::sqlite3_stmt,
-    delete_edges_from: *mut ffi::sqlite3_stmt,
-    update_meta: *mut ffi::sqlite3_stmt,
-    /// Single batch fetch statement with 64 placeholders
-    /// Unused slots are bound to -1 (won't match any rowid)
-    batch_fetch_nodes: *mut ffi::sqlite3_stmt,
-    /// Table and column names for lazy re-preparation
-    table_name: String,
-    column_name: String,
-    /// Whether statements need to be prepared (true after finalize, false after prepare)
-    needs_prepare: bool,
-}
-
-impl HnswStmtCache {
-    fn new() -> Self {
-        HnswStmtCache {
-            get_node_data: std::ptr::null_mut(),
-            get_node_level: std::ptr::null_mut(),
-            get_edges: std::ptr::null_mut(),
-            get_edges_with_dist: std::ptr::null_mut(),
-            insert_node: std::ptr::null_mut(),
-            insert_edge: std::ptr::null_mut(),
-            delete_edges_from: std::ptr::null_mut(),
-            update_meta: std::ptr::null_mut(),
-            batch_fetch_nodes: std::ptr::null_mut(),
-            table_name: String::new(),
-            column_name: String::new(),
-            needs_prepare: true, // Need to prepare on first use
-        }
-    }
-
-    /// Prepare all statements for this HNSW index
-    ///
-    /// # Safety
-    /// Must be called with a valid sqlite3 database handle
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn prepare(
-        &mut self,
-        db: *mut ffi::sqlite3,
-        table_name: &str,
-        column_name: &str,
-    ) -> crate::error::Result<()> {
-        use std::ffi::CString;
-
-        // Prepare get_node_data: SELECT rowid, level, vector FROM hnsw_nodes WHERE rowid = ?
-        let sql = CString::new(format!(
-            "SELECT rowid, level, vector FROM \"{}_{}_hnsw_nodes\" WHERE rowid = ?",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.get_node_data,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare get_edges: SELECT to_rowid FROM hnsw_edges WHERE from_rowid = ? AND level = ?
-        let sql = CString::new(format!(
-            "SELECT to_rowid FROM \"{}_{}_hnsw_edges\" WHERE from_rowid = ? AND level = ?",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.get_edges,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare get_edges_with_dist: SELECT to_rowid, distance FROM hnsw_edges WHERE from_rowid = ? AND level = ?
-        // Used by prune to avoid re-computing distances (they're stored when edges are created)
-        let sql = CString::new(format!(
-            "SELECT to_rowid, distance FROM \"{}_{}_hnsw_edges\" WHERE from_rowid = ? AND level = ?",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.get_edges_with_dist,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare insert_node: INSERT INTO hnsw_nodes (rowid, level, vector) VALUES (?, ?, ?)
-        let sql = CString::new(format!(
-            "INSERT INTO \"{}_{}_hnsw_nodes\" (rowid, level, vector) VALUES (?, ?, ?)",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.insert_node,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare insert_edge: INSERT OR IGNORE INTO hnsw_edges (from_rowid, to_rowid, level) VALUES (?, ?, ?)
-        let sql = CString::new(format!(
-            "INSERT OR IGNORE INTO \"{}_{}_hnsw_edges\" (from_rowid, to_rowid, level) VALUES (?, ?, ?)",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.insert_edge,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare delete_edges_from: DELETE FROM hnsw_edges WHERE from_rowid = ? AND level = ?
-        let sql = CString::new(format!(
-            "DELETE FROM \"{}_{}_hnsw_edges\" WHERE from_rowid = ? AND level = ?",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.delete_edges_from,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare update_meta: single UPDATE for dynamic metadata fields
-        let sql = CString::new(format!(
-            "UPDATE \"{}_{}_hnsw_meta\" SET \
-             entry_point_rowid = ?, entry_point_level = ?, num_nodes = ?, hnsw_version = ? \
-             WHERE id = 1",
-            table_name, column_name
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.update_meta,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Prepare batch_fetch_nodes with 64 placeholders (pad unused with -1)
-        let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
-        let placeholders = (0..64).map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = CString::new(format!(
-            "SELECT rowid, level, vector FROM \"{}\" WHERE rowid IN ({})",
-            nodes_table, placeholders
-        ))
-        .map_err(|e| crate::error::Error::InvalidParameter(format!("Invalid SQL: {}", e)))?;
-
-        let rc = ffi::sqlite3_prepare_v2(
-            db,
-            sql.as_ptr(),
-            -1,
-            &mut self.batch_fetch_nodes,
-            std::ptr::null_mut(),
-        );
-        if rc != ffi::SQLITE_OK {
-            return Err(crate::error::Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
-        }
-
-        // Store table/column names for lazy re-preparation after finalize
-        self.table_name = table_name.to_string();
-        self.column_name = column_name.to_string();
-        self.needs_prepare = false;
-
-        // Note: We used to reset statements here, but that's not sufficient.
-        // In shared-cache mode, even reset statements hold schema read locks.
-        // The solution is to finalize after CREATE and re-prepare lazily on first use.
-        // See finalize_for_shared_cache() below.
-
-        Ok(())
-    }
-
-    /// Finalize all statements to release schema locks in shared-cache mode
-    ///
-    /// In shared-cache mode, prepared statements hold read locks on the schema
-    /// even after being reset. This prevents other connections from writing.
-    /// Call this after table creation to allow other connections to work,
-    /// then statements will be re-prepared lazily on first actual use.
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn finalize_for_shared_cache(&mut self) {
-        // Finalize all statements to fully release locks
-        if !self.get_node_data.is_null() {
-            ffi::sqlite3_finalize(self.get_node_data);
-            self.get_node_data = std::ptr::null_mut();
-        }
-        if !self.get_node_level.is_null() {
-            ffi::sqlite3_finalize(self.get_node_level);
-            self.get_node_level = std::ptr::null_mut();
-        }
-        if !self.get_edges.is_null() {
-            ffi::sqlite3_finalize(self.get_edges);
-            self.get_edges = std::ptr::null_mut();
-        }
-        if !self.get_edges_with_dist.is_null() {
-            ffi::sqlite3_finalize(self.get_edges_with_dist);
-            self.get_edges_with_dist = std::ptr::null_mut();
-        }
-        if !self.insert_node.is_null() {
-            ffi::sqlite3_finalize(self.insert_node);
-            self.insert_node = std::ptr::null_mut();
-        }
-        if !self.insert_edge.is_null() {
-            ffi::sqlite3_finalize(self.insert_edge);
-            self.insert_edge = std::ptr::null_mut();
-        }
-        if !self.delete_edges_from.is_null() {
-            ffi::sqlite3_finalize(self.delete_edges_from);
-            self.delete_edges_from = std::ptr::null_mut();
-        }
-        if !self.update_meta.is_null() {
-            ffi::sqlite3_finalize(self.update_meta);
-            self.update_meta = std::ptr::null_mut();
-        }
-        if !self.batch_fetch_nodes.is_null() {
-            ffi::sqlite3_finalize(self.batch_fetch_nodes);
-            self.batch_fetch_nodes = std::ptr::null_mut();
-        }
-        // Mark that statements need to be prepared on next use
-        self.needs_prepare = true;
-    }
-
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn finalize(&mut self) {
-        if !self.get_node_data.is_null() {
-            ffi::sqlite3_finalize(self.get_node_data);
-            self.get_node_data = std::ptr::null_mut();
-        }
-        if !self.get_node_level.is_null() {
-            ffi::sqlite3_finalize(self.get_node_level);
-            self.get_node_level = std::ptr::null_mut();
-        }
-        if !self.get_edges.is_null() {
-            ffi::sqlite3_finalize(self.get_edges);
-            self.get_edges = std::ptr::null_mut();
-        }
-        if !self.get_edges_with_dist.is_null() {
-            ffi::sqlite3_finalize(self.get_edges_with_dist);
-            self.get_edges_with_dist = std::ptr::null_mut();
-        }
-        if !self.insert_node.is_null() {
-            ffi::sqlite3_finalize(self.insert_node);
-            self.insert_node = std::ptr::null_mut();
-        }
-        if !self.insert_edge.is_null() {
-            ffi::sqlite3_finalize(self.insert_edge);
-            self.insert_edge = std::ptr::null_mut();
-        }
-        if !self.delete_edges_from.is_null() {
-            ffi::sqlite3_finalize(self.delete_edges_from);
-            self.delete_edges_from = std::ptr::null_mut();
-        }
-        if !self.update_meta.is_null() {
-            ffi::sqlite3_finalize(self.update_meta);
-            self.update_meta = std::ptr::null_mut();
-        }
-        // Finalize batch fetch statement
-        if !self.batch_fetch_nodes.is_null() {
-            ffi::sqlite3_finalize(self.batch_fetch_nodes);
-            self.batch_fetch_nodes = std::ptr::null_mut();
-        }
-    }
-}
-
-impl Drop for HnswStmtCache {
-    fn drop(&mut self) {
-        // Safety: finalize() checks for null pointers and handles them gracefully
-        unsafe {
-            self.finalize();
-        }
-    }
+/// The index of a vector column: its tables, which only exist when the column has hnsw(), and the statements for them.
+struct ColumnIndex {
+    tables: IndexTables,
+    statements: HnswStmtCache,
 }
 
 /// vec0 virtual table structure
@@ -632,8 +293,8 @@ pub struct Vec0Tab {
     table_name: String,
     columns: Vec<ColumnDef>,
     index_type: IndexType,
-    db: *mut ffi::sqlite3,               // Raw database handle for operations
-    hnsw_stmt_cache: Vec<HnswStmtCache>, // One cache per vector column
+    db: *mut ffi::sqlite3,     // Raw database handle for operations
+    indexes: Vec<ColumnIndex>, // One per vector column
 }
 
 /// Normalize SQL type specification to standard SQLite types
@@ -709,7 +370,60 @@ fn extract_hnsw_clause(arg: &str) -> (String, Option<String>) {
     (without_hnsw, Some(hnsw_clause))
 }
 
+/// What indexes have always been created with. It is not the 1/ln(M) of `HnswParams`, but close to it for the default M.
+const LEVEL_FACTOR: f64 = 0.28768207245178085;
+
+/// The settings of a new index on a column with this definition.
+fn new_settings(
+    dimensions: usize,
+    vec_type: VectorType,
+    index_quantization: IndexQuantization,
+    declared: &HnswColumnParams,
+) -> HnswMetadata {
+    let mut settings = HnswMetadata::with_index_quantization(
+        dimensions as i32,
+        vec_type,
+        declared.distance_metric,
+        index_quantization,
+    );
+    settings.params.level_factor = LEVEL_FACTOR;
+    if let Some(m) = declared.m {
+        settings.params.m = m;
+        settings.params.max_m0 = m * 2;
+    }
+    if let Some(ef_construction) = declared.ef_construction {
+        settings.params.ef_construction = ef_construction;
+    }
+    settings
+}
+
 impl Vec0Tab {
+    /// The tables behind this one that are in its database, with those of older versions.
+    fn existing_shadow_tables(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        let mut names: Vec<String> = ["data", "info", "chunks", "rowids", "auxiliary"]
+            .map(|part| format!("{}_{part}", self.table_name))
+            .into();
+        for i in 0..16 {
+            for part in ["vector_chunks", "metadatachunks", "metadatatext"] {
+                names.push(format!("{}_{part}{i:02}", self.table_name));
+            }
+        }
+        for column in &self.columns {
+            if matches!(column.col_type, ColumnType::Vector { .. }) {
+                for part in ["nodes", "edges", "meta"] {
+                    names.push(format!("{}_{}_hnsw_{part}", self.table_name, column.name));
+                }
+            }
+        }
+        let slots = vec!["?"; names.len()].join(",");
+        conn.prepare(&format!(
+            "SELECT name FROM {} WHERE type = 'table' AND name COLLATE NOCASE IN ({slots})",
+            qualified(&self.schema_name, "sqlite_master")
+        ))?
+        .query_map(rusqlite::params_from_iter(names), |row| row.get(0))?
+        .collect()
+    }
+
     fn parse_create_args(args: &[&str]) -> Result<(String, String, Vec<ColumnDef>, IndexType)> {
         let mut columns = Vec::new();
         let mut index_type = IndexType::Hnsw; // Default
@@ -947,16 +661,14 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             drop(conn); // from_handle creates non-owned connection, safe to drop
         }
 
-        // Initialize statement cache (one per vector column)
-        // NOTE: Statements are NOT prepared here - they will be prepared in create()
-        // after shadow tables are created. For existing tables being reopened,
-        // statements are prepared on first use (lazy initialization).
-        let num_vector_columns = columns
+        // The statements are prepared on first use, once the tables exist
+        let indexes = columns
             .iter()
             .filter(|c| matches!(c.col_type, ColumnType::Vector { .. }))
-            .count();
-        let hnsw_stmt_cache = (0..num_vector_columns)
-            .map(|_| HnswStmtCache::new())
+            .map(|c| ColumnIndex {
+                tables: IndexTables::new(&schema_name, &table_name, &c.name),
+                statements: HnswStmtCache::default(),
+            })
             .collect();
 
         Ok((
@@ -968,7 +680,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 columns,
                 index_type,
                 db: db_handle,
-                hnsw_stmt_cache,
+                indexes,
             },
         ))
     }
@@ -1106,39 +818,12 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
                 data_columns,
             };
 
-            // Collect vector column names for cleanup
-            let vector_column_names: Vec<&str> = vtab
-                .columns
-                .iter()
-                .filter_map(|c| {
-                    if matches!(c.col_type, ColumnType::Vector { .. }) {
-                        Some(c.name.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            // Drop any existing shadow tables first (cleanup from failed previous CREATE)
-            shadow::drop_shadow_tables_ffi(
-                db_handle,
-                &vtab.schema_name,
-                &vtab.table_name,
-                &config,
-                &vector_column_names,
-            )
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-            shadow::create_shadow_tables_ffi(
-                db_handle,
-                &vtab.schema_name,
-                &vtab.table_name,
-                &config,
-            )
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            let conn = Connection::from_handle(db_handle)?;
+            shadow::create_shadow_tables(&conn, &vtab.schema_name, &vtab.table_name, &config)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
             // Create HNSW shadow tables for vector columns that have hnsw() enabled
-            let mut vec_col_idx = 0;
+            let mut indexes = vtab.indexes.iter();
             for col in vtab.columns.iter() {
                 if let ColumnType::Vector {
                     vec_type,
@@ -1146,6 +831,7 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
                     index_quantization,
                     hnsw_params,
                 } = &col.col_type
+                    && let Some(index) = indexes.next()
                 {
                     // Only create HNSW tables if hnsw() was specified
                     if hnsw_params.enabled {
@@ -1173,49 +859,19 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
                             );
                         }
 
-                        shadow::create_hnsw_shadow_tables_with_params_ffi(
-                            db_handle,
-                            &vtab.table_name,
-                            &col.name,
-                            *dimensions as i32,
-                            *vec_type,
-                            hnsw_params.distance_metric,
-                            *index_quantization,
-                            hnsw_params.m,
-                            hnsw_params.ef_construction,
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        // Prepare statements for this vector column
-                        // SAFETY: vtab is valid and we need mutable access to stmt cache
-                        let vtab_mut = &vtab as *const _ as *mut Vec0Tab;
-                        let cache_vec = &mut (*vtab_mut).hnsw_stmt_cache;
-                        if let Some(cache) = cache_vec.get_mut(vec_col_idx) {
-                            cache
-                                .prepare(db_handle, &vtab.table_name, &col.name)
-                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-                        }
-
-                        vec_col_idx += 1;
+                        shadow::create_index_tables(&conn, &index.tables)
+                            .and_then(|()| {
+                                new_settings(
+                                    *dimensions,
+                                    *vec_type,
+                                    *index_quantization,
+                                    hnsw_params,
+                                )
+                                .save_to_db(&conn, &index.tables)
+                            })
+                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
                     }
                 }
-            }
-
-            // Register MATCH operator for KNN queries
-            // This enables syntax like: WHERE embedding MATCH '[1,2,3]'
-            let conn = Connection::from_handle(db_handle)?;
-            conn.overload_function("match", 2)?;
-            drop(conn); // from_handle creates non-owned connection, safe to drop
-
-            // CRITICAL: Finalize all statements to release schema locks in shared-cache mode.
-            // In shared-cache mode, even reset prepared statements hold read locks on the
-            // schema, preventing other connections from accessing the database.
-            // By finalizing here, we allow Senzing (via a different connection) to access
-            // the database immediately after CREATE TABLE completes.
-            // Statements will be lazily re-prepared on first actual use (INSERT/SELECT).
-            let vtab_mut = &vtab as *const _ as *mut Vec0Tab;
-            for cache in (*vtab_mut).hnsw_stmt_cache.iter_mut() {
-                cache.finalize_for_shared_cache();
             }
         }
 
@@ -1223,53 +879,14 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
     }
 
     fn destroy(&self) -> rusqlite::Result<()> {
-        // Finalize all prepared statements
-        // SAFETY: We're finalizing statements that we own
-        unsafe {
-            // Need mutable access, but we have &self
-            // Cast away const for cleanup (safe because this is called during drop)
-            let self_mut = self as *const _ as *mut Vec0Tab;
-            for cache in (*self_mut).hnsw_stmt_cache.iter_mut() {
-                cache.finalize();
-            }
-        }
-
-        // Drop shadow tables manually (SQLite doesn't auto-drop without xShadowName)
-        // SAFETY: db is a valid sqlite3 handle from SQLite
+        // SAFETY: self.db is valid for the lifetime of the virtual table
         let conn = unsafe { Connection::from_handle(self.db)? };
-
-        // Build list of shadow tables to drop (unified storage schema)
-        let mut shadow_tables = vec![
-            format!("{}_data", self.table_name), // Unified data table (vectors + non-vectors)
-            format!("{}_info", self.table_name), // Version metadata
-        ];
-
-        // Add HNSW tables for each vector column
-        for col in self.columns.iter() {
-            if let ColumnType::Vector { .. } = col.col_type {
-                // HNSW tables
-                shadow_tables.push(format!("{}_{}_hnsw_nodes", self.table_name, col.name));
-                shadow_tables.push(format!("{}_{}_hnsw_edges", self.table_name, col.name));
-                shadow_tables.push(format!("{}_{}_hnsw_meta", self.table_name, col.name));
-            }
+        for table in self.existing_shadow_tables(&conn)? {
+            conn.execute(
+                &format!("DROP TABLE {}", qualified(&self.schema_name, &table)),
+                [],
+            )?;
         }
-
-        // Legacy tables (from old chunked schema - for migration cleanup)
-        shadow_tables.push(format!("{}_chunks", self.table_name));
-        shadow_tables.push(format!("{}_rowids", self.table_name));
-        shadow_tables.push(format!("{}_auxiliary", self.table_name));
-        for i in 0..16 {
-            shadow_tables.push(format!("{}_vector_chunks{:02}", self.table_name, i));
-            shadow_tables.push(format!("{}_metadatachunks{:02}", self.table_name, i));
-            shadow_tables.push(format!("{}_metadatatext{:02}", self.table_name, i));
-        }
-
-        // Drop each shadow table (ignore errors for tables that don't exist)
-        for table in shadow_tables {
-            let _ = conn.execute(&format!("DROP TABLE IF EXISTS \"{}\"", table), []);
-        }
-
-        drop(conn); // Don't close the connection
         Ok(())
     }
 
@@ -1349,32 +966,31 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
         let conn = unsafe { Connection::from_handle(self.db)? };
 
         // Delete from HNSW index for each vector column with HNSW enabled
+        let mut indexes = self.indexes.iter();
         for col in &self.columns {
             if let ColumnType::Vector { hnsw_params, .. } = &col.col_type
+                && let Some(index) = indexes.next()
                 && hnsw_params.enabled
             {
-                let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col.name);
-                let edges_table = format!("{}_{}_hnsw_edges", self.table_name, col.name);
+                let tables = &index.tables;
 
                 // Delete node (ignore errors if table doesn't exist)
                 let _ = conn.execute(
-                    &format!("DELETE FROM \"{}\" WHERE rowid = ?", nodes_table),
+                    &format!("DELETE FROM {} WHERE rowid = ?", tables.nodes),
                     [rowid],
                 );
 
                 // Delete edges (ignore errors if table doesn't exist)
                 let _ = conn.execute(
                     &format!(
-                        "DELETE FROM \"{}\" WHERE from_rowid = ? OR to_rowid = ?",
-                        edges_table
+                        "DELETE FROM {} WHERE from_rowid = ? OR to_rowid = ?",
+                        tables.edges
                     ),
                     rusqlite::params![rowid, rowid],
                 );
 
                 // Update metadata if it exists
-                if let Ok(Some(mut meta)) =
-                    HnswMetadata::load_unchecked(&conn, &self.table_name, &col.name)
-                {
+                if let Ok(Some(mut meta)) = HnswMetadata::load_unchecked(&conn, tables) {
                     meta.num_nodes = meta.num_nodes.saturating_sub(1);
                     meta.hnsw_version = meta.hnsw_version.wrapping_add(1);
 
@@ -1383,8 +999,8 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
                         let new_entry: Option<(i64, i32)> = conn
                             .query_row(
                                 &format!(
-                                    "SELECT rowid, level FROM \"{}\" ORDER BY level DESC LIMIT 1",
-                                    nodes_table
+                                    "SELECT rowid, level FROM {} ORDER BY level DESC LIMIT 1",
+                                    tables.nodes
                                 ),
                                 [],
                                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1402,7 +1018,7 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
                         }
                     }
 
-                    let _ = meta.save_to_db(&conn, &self.table_name, &col.name);
+                    let _ = meta.save_to_db(&conn, tables);
                 }
             }
         }
@@ -1566,119 +1182,31 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
                 } = &col.col_type
             {
                 // Load or initialize HNSW metadata
-                let mut metadata = HnswMetadata::load_from_db(&conn, &self.table_name, &col_name)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                    .unwrap_or_else(|| {
-                        HnswMetadata::with_index_quantization(
-                            *dimensions as i32,
-                            *vec_type,
-                            hnsw_params.distance_metric,
-                            *index_quantization,
-                        )
-                    });
-
-                // Get statement cache for this vector column
-                // SAFETY: We need mutable access to the cache
-                let stmt_cache_ref = unsafe {
-                    if vec_col_idx < self.hnsw_stmt_cache.len() {
-                        let self_mut = self as *const _ as *mut Vec0Tab;
-                        let cache = &mut (&mut *self_mut).hnsw_stmt_cache[vec_col_idx];
-
-                        let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col_name);
-                        let edges_table = format!("{}_{}_hnsw_edges", self.table_name, col_name);
-                        let meta_table = format!("{}_{}_hnsw_meta", self.table_name, col_name);
-
-                        conn.prepare_or_reuse(
-                            &mut cache.get_node_data,
-                            &format!(
-                                "SELECT rowid, level, vector FROM \"{}\" WHERE rowid = ?",
-                                nodes_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                            &mut cache.get_edges,
-                            &format!(
-                                "SELECT to_rowid FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                edges_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(&mut cache.insert_node,
-                                    &format!("INSERT OR REPLACE INTO \"{}\" (rowid, level, vector) VALUES (?, ?, ?)", nodes_table))
-                                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(&mut cache.insert_edge,
-                                    &format!("INSERT OR IGNORE INTO \"{}\" (from_rowid, to_rowid, level) VALUES (?, ?, ?)", edges_table))
-                                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                            &mut cache.delete_edges_from,
-                            &format!(
-                                "DELETE FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                edges_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                            &mut cache.update_meta,
-                            &format!(
-                                "UPDATE \"{}\" SET \
-                                     entry_point_rowid = ?, entry_point_level = ?, \
-                                     num_nodes = ?, hnsw_version = ? \
-                                     WHERE id = 1",
-                                meta_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                                &mut cache.get_edges_with_dist,
-                                &format!(
-                                    "SELECT to_rowid, distance FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                    edges_table
-                                ),
+                let mut metadata =
+                    HnswMetadata::load_from_db(&conn, &self.indexes[vec_col_idx].tables)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
+                        .unwrap_or_else(|| {
+                            HnswMetadata::with_index_quantization(
+                                *dimensions as i32,
+                                *vec_type,
+                                hnsw_params.distance_metric,
+                                *index_quantization,
                             )
-                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                        });
 
-                        let placeholders = (0..64).map(|_| "?").collect::<Vec<_>>().join(",");
-                        conn.prepare_or_reuse(
-                            &mut cache.batch_fetch_nodes,
-                            &format!(
-                                "SELECT rowid, level, vector FROM \"{}\" WHERE rowid IN ({})",
-                                nodes_table, placeholders
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        let cache = &self.hnsw_stmt_cache[vec_col_idx];
-                        Some(hnsw::insert::HnswStmtCache {
-                            get_node_data: cache.get_node_data,
-                            get_edges: cache.get_edges,
-                            get_edges_with_dist: cache.get_edges_with_dist,
-                            insert_node: cache.insert_node,
-                            insert_edge: cache.insert_edge,
-                            delete_edges_from: cache.delete_edges_from,
-                            update_meta: cache.update_meta,
-                            batch_fetch_nodes: cache.batch_fetch_nodes,
-                        })
-                    } else {
-                        None
-                    }
-                };
+                let index = &mut self.indexes[vec_col_idx];
+                // SAFETY: always this connection and these tables
+                unsafe { index.statements.prepare(&conn, &index.tables) }
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
                 // Insert into HNSW graph
                 hnsw::insert::insert_hnsw(
                     &conn,
                     &mut metadata,
-                    &self.table_name,
-                    &col_name,
+                    &index.tables,
                     rowid,
                     &vector_data,
-                    stmt_cache_ref.as_ref(),
+                    Some(&index.statements),
                 )
                 .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
             }
@@ -1870,13 +1398,12 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
                     hnsw_params,
                 } = &col.col_type
             {
-                let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col_name);
-                let edges_table = format!("{}_{}_hnsw_edges", self.table_name, col_name);
+                let tables = &self.indexes[vec_col_idx].tables;
 
                 // Get old level before deletion
                 let old_level: Option<i32> = conn
                     .query_row(
-                        &format!("SELECT level FROM \"{}\" WHERE rowid = ?", nodes_table),
+                        &format!("SELECT level FROM {} WHERE rowid = ?", tables.nodes),
                         [old_rowid],
                         |row| row.get(0),
                     )
@@ -1884,135 +1411,48 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
 
                 // Delete old node and edges
                 let _ = conn.execute(
-                    &format!("DELETE FROM \"{}\" WHERE rowid = ?", nodes_table),
+                    &format!("DELETE FROM {} WHERE rowid = ?", tables.nodes),
                     [old_rowid],
                 );
                 let _ = conn.execute(
                     &format!(
-                        "DELETE FROM \"{}\" WHERE from_rowid = ? OR to_rowid = ?",
-                        edges_table
+                        "DELETE FROM {} WHERE from_rowid = ? OR to_rowid = ?",
+                        tables.edges
                     ),
                     rusqlite::params![old_rowid, old_rowid],
                 );
 
                 // Insert new node into HNSW
-                let mut metadata = HnswMetadata::load_from_db(&conn, &self.table_name, &col_name)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                    .unwrap_or_else(|| {
-                        HnswMetadata::with_index_quantization(
-                            *dimensions as i32,
-                            *vec_type,
-                            hnsw_params.distance_metric,
-                            *index_quantization,
-                        )
-                    });
+                let mut metadata =
+                    HnswMetadata::load_from_db(&conn, &self.indexes[vec_col_idx].tables)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
+                        .unwrap_or_else(|| {
+                            HnswMetadata::with_index_quantization(
+                                *dimensions as i32,
+                                *vec_type,
+                                hnsw_params.distance_metric,
+                                *index_quantization,
+                            )
+                        });
 
                 // Decrement node count since we're replacing
                 if old_level.is_some() {
                     metadata.num_nodes = metadata.num_nodes.saturating_sub(1);
                 }
 
-                // Get statement cache for this vector column
-                let stmt_cache_ref = unsafe {
-                    if vec_col_idx < self.hnsw_stmt_cache.len() {
-                        let self_mut = self as *const _ as *mut Vec0Tab;
-                        let cache = &mut (&mut *self_mut).hnsw_stmt_cache[vec_col_idx];
-
-                        let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col_name);
-                        let edges_table = format!("{}_{}_hnsw_edges", self.table_name, col_name);
-                        let meta_table = format!("{}_{}_hnsw_meta", self.table_name, col_name);
-
-                        conn.prepare_or_reuse(
-                            &mut cache.get_node_data,
-                            &format!(
-                                "SELECT rowid, level, vector FROM \"{}\" WHERE rowid = ?",
-                                nodes_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                            &mut cache.get_edges,
-                            &format!(
-                                "SELECT to_rowid FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                edges_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(&mut cache.insert_node,
-                                &format!("INSERT OR REPLACE INTO \"{}\" (rowid, level, vector) VALUES (?, ?, ?)", nodes_table))
-                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(&mut cache.insert_edge,
-                                &format!("INSERT OR IGNORE INTO \"{}\" (from_rowid, to_rowid, level) VALUES (?, ?, ?)", edges_table))
-                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                            &mut cache.delete_edges_from,
-                            &format!(
-                                "DELETE FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                edges_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                            &mut cache.update_meta,
-                            &format!(
-                                "UPDATE \"{}\" SET \
-                                     entry_point_rowid = ?, entry_point_level = ?, \
-                                     num_nodes = ?, hnsw_version = ? \
-                                     WHERE id = 1",
-                                meta_table
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        conn.prepare_or_reuse(
-                                &mut cache.get_edges_with_dist,
-                                &format!(
-                                    "SELECT to_rowid, distance FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                    edges_table
-                                ),
-                            )
-                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        let placeholders = (0..64).map(|_| "?").collect::<Vec<_>>().join(",");
-                        conn.prepare_or_reuse(
-                            &mut cache.batch_fetch_nodes,
-                            &format!(
-                                "SELECT rowid, level, vector FROM \"{}\" WHERE rowid IN ({})",
-                                nodes_table, placeholders
-                            ),
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        let cache = &self.hnsw_stmt_cache[vec_col_idx];
-                        Some(hnsw::insert::HnswStmtCache {
-                            get_node_data: cache.get_node_data,
-                            get_edges: cache.get_edges,
-                            get_edges_with_dist: cache.get_edges_with_dist,
-                            insert_node: cache.insert_node,
-                            insert_edge: cache.insert_edge,
-                            delete_edges_from: cache.delete_edges_from,
-                            update_meta: cache.update_meta,
-                            batch_fetch_nodes: cache.batch_fetch_nodes,
-                        })
-                    } else {
-                        None
-                    }
-                };
+                let index = &mut self.indexes[vec_col_idx];
+                // SAFETY: always this connection and these tables
+                unsafe { index.statements.prepare(&conn, &index.tables) }
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
                 // Re-insert with new vector
                 hnsw::insert::insert_hnsw(
                     &conn,
                     &mut metadata,
-                    &self.table_name,
-                    &col_name,
+                    &index.tables,
                     old_rowid,
                     &vector_data,
-                    stmt_cache_ref.as_ref(),
+                    Some(&index.statements),
                 )
                 .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
             }
@@ -2180,107 +1620,25 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
 
                     let result = if hnsw_enabled {
                         // HNSW mode: use approximate search with cached statements
-                        let metadata =
-                            HnswMetadata::load_from_db(&conn, &vtab.table_name, &col.name)
-                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                        let tables = &vtab.indexes[vec_col_idx].tables;
+                        let metadata = HnswMetadata::load_from_db(&conn, tables)
+                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
                         if let Some(meta) = metadata {
-                            // Prepare search statements for this query using raw FFI
-                            // Create local statement handles (prepared once per query)
-                            let nodes_table =
-                                format!("{}_{}_hnsw_nodes", vtab.table_name, col.name);
-                            let edges_table =
-                                format!("{}_{}_hnsw_edges", vtab.table_name, col.name);
-
-                            let mut get_node_stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
-                            let mut get_edges_stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
-                            let mut batch_fetch_stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
-
-                            // Prepare get_node_data
-                            let sql = std::ffi::CString::new(format!(
-                                "SELECT rowid, level, vector FROM \"{}\" WHERE rowid = ?",
-                                nodes_table
-                            ))
-                            .unwrap();
-                            ffi::sqlite3_prepare_v2(
-                                conn.handle(),
-                                sql.as_ptr(),
-                                -1,
-                                &mut get_node_stmt,
-                                std::ptr::null_mut(),
-                            );
-
-                            // Prepare get_edges
-                            let sql = std::ffi::CString::new(format!(
-                                "SELECT to_rowid FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-                                edges_table
-                            ))
-                            .unwrap();
-                            ffi::sqlite3_prepare_v2(
-                                conn.handle(),
-                                sql.as_ptr(),
-                                -1,
-                                &mut get_edges_stmt,
-                                std::ptr::null_mut(),
-                            );
-
-                            // Prepare batch_fetch_nodes (64 placeholders)
-                            let placeholders = (0..64).map(|_| "?").collect::<Vec<_>>().join(",");
-                            let sql = std::ffi::CString::new(format!(
-                                "SELECT rowid, level, vector FROM \"{}\" WHERE rowid IN ({})",
-                                nodes_table, placeholders
-                            ))
-                            .unwrap();
-                            ffi::sqlite3_prepare_v2(
-                                conn.handle(),
-                                sql.as_ptr(),
-                                -1,
-                                &mut batch_fetch_stmt,
-                                std::ptr::null_mut(),
-                            );
-
-                            let search_cache = hnsw::search::SearchStmtCache {
-                                get_node_data: if get_node_stmt.is_null() {
-                                    None
-                                } else {
-                                    Some(get_node_stmt)
-                                },
-                                get_edges: if get_edges_stmt.is_null() {
-                                    None
-                                } else {
-                                    Some(get_edges_stmt)
-                                },
-                                batch_fetch_nodes: if batch_fetch_stmt.is_null() {
-                                    None
-                                } else {
-                                    Some(batch_fetch_stmt)
-                                },
-                            };
-
-                            let search_result = hnsw::search::search_hnsw(
+                            let mut statements = HnswStmtCache::default();
+                            statements
+                                .prepare_search(&conn, tables)
+                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                            hnsw::search::search_hnsw(
                                 &conn,
                                 &meta,
-                                &vtab.table_name,
-                                &col.name,
+                                tables,
                                 &query_vector,
                                 k as usize,
                                 None,
-                                Some(&search_cache),
+                                Some(&statements),
                             )
-                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)));
-
-                            // Finalize local statements
-                            if !get_node_stmt.is_null() {
-                                ffi::sqlite3_finalize(get_node_stmt);
-                            }
-                            if !get_edges_stmt.is_null() {
-                                ffi::sqlite3_finalize(get_edges_stmt);
-                            }
-                            if !batch_fetch_stmt.is_null() {
-                                ffi::sqlite3_finalize(batch_fetch_stmt);
-                            }
-
-                            search_result?
+                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
                         } else {
                             // HNSW index is missing or corrupted
                             drop(conn);

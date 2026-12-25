@@ -14,6 +14,7 @@ pub mod vector;
 pub mod vtab;
 
 pub use error::{Error, Result};
+pub use sql_name::IndexTables;
 pub use vector::{Vector, VectorType};
 pub use vtab::StmtHandleGuard;
 
