@@ -10,7 +10,7 @@ use crate::hnsw::insert::index_vector;
 use crate::hnsw::statements::{HnswStmtCache, NODES_PER_BATCH};
 use crate::hnsw::storage;
 use crate::sql_name::IndexTables;
-use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
+use crate::vector::{Vector, VectorRef};
 use fixedbitset::FixedBitSet;
 use rusqlite::Connection;
 use std::collections::{BinaryHeap, HashSet};
@@ -350,12 +350,7 @@ pub fn search_layer(
     })?;
 
     // Determine the element type for stored vectors (may be quantized)
-    let stored_element_type = match ctx.metadata.index_quantization {
-        IndexQuantization::Int8 if ctx.metadata.element_type == VectorType::Float32 => {
-            VectorType::Int8
-        }
-        _ => ctx.metadata.element_type,
-    };
+    let stored_element_type = ctx.metadata.stored_element_type();
 
     // Zero-copy: use VectorRef instead of Vector to avoid allocation
     let entry_ref = VectorRef::from_blob(

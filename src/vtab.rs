@@ -165,12 +165,7 @@ unsafe fn check_page_size_for_vectors(
     dimensions: usize,
     vec_type: VectorType,
 ) -> Option<(i32, i32)> {
-    // Calculate vector size in bytes
-    let vector_bytes = match vec_type {
-        VectorType::Float32 => dimensions * 4,
-        VectorType::Int8 => dimensions,
-        VectorType::Bit => dimensions.div_ceil(8),
-    };
+    let vector_bytes = i64::try_from(vec_type.byte_len(dimensions)).unwrap_or(i64::MAX / 8);
 
     // Query current page_size
     let sql = std::ffi::CString::new("PRAGMA page_size").unwrap();
@@ -192,12 +187,12 @@ unsafe fn check_page_size_for_vectors(
     // Records larger than this go to overflow pages
     let inline_threshold = (page_size - 35) / 4;
 
-    if vector_bytes as i32 > inline_threshold {
+    if vector_bytes > i64::from(inline_threshold) {
         // Find minimum recommended page_size
         // inline_threshold >= vector_bytes
         // (page_size - 35) / 4 >= vector_bytes
         // page_size >= vector_bytes * 4 + 35
-        let min_page_size = (vector_bytes as i32 * 4) + 35;
+        let min_page_size = (vector_bytes * 4) + 35;
 
         // Round up to next power of 2 (SQLite requires power-of-2 page sizes)
         let recommended = if min_page_size <= 4096 {
@@ -235,6 +230,51 @@ unsafe fn warn_about_page_size(db: *mut ffi::sqlite3, table: &str, column: &Vect
             column.name,
             column.vec_type.byte_len(dimensions)
         );
+    }
+}
+
+/// The largest `M`: the lowest level has twice as many links.
+const MAX_M: i32 = i32::MAX / 2;
+
+/// Refuse a new vector column that could not be used.
+///
+/// Only for new tables. Earlier versions created such tables, and those have to open.
+fn check_new_column(column: &ColumnDef) -> Result<()> {
+    let ColumnType::Vector {
+        vec_type,
+        dimensions,
+        hnsw_params,
+        ..
+    } = &column.col_type
+    else {
+        return Ok(());
+    };
+    let refuse = |reason: String| {
+        let name = &column.name;
+        Err(Error::InvalidParameter(format!(
+            "column '{name}': {reason}"
+        )))
+    };
+    if !(1..=i32::MAX as usize).contains(dimensions) {
+        return refuse(format!(
+            "the number of dimensions must be from 1 to {}, not {dimensions}",
+            i32::MAX
+        ));
+    }
+    if !hnsw_params.enabled {
+        return Ok(());
+    }
+    if *vec_type == VectorType::Bit {
+        return refuse("hnsw() is not supported on a bit column".to_string());
+    }
+    if hnsw_params.distance_metric == DistanceMetric::Hamming {
+        return refuse("distance=hamming is only for bit columns".to_string());
+    }
+    match hnsw_params.m {
+        Some(m) if !(2..=MAX_M).contains(&m) => {
+            refuse(format!("M must be from 2 to {MAX_M}, not {m}"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -402,10 +442,12 @@ fn vector_column(column: &ColumnDef, schema: &str, table: &str) -> Option<Vector
         name: column.name.clone(),
         vec_type: *vec_type,
         dimensions: *dimensions,
-        distance_metric: match vec_type {
+        distance_metric: match (vec_type, hnsw_params.distance_metric) {
             // Bits have no other distance
-            VectorType::Bit => DistanceMetric::Hamming,
-            _ => hnsw_params.distance_metric,
+            (VectorType::Bit, _) => DistanceMetric::Hamming,
+            // What earlier versions used, which accepted this definition
+            (_, DistanceMetric::Hamming) => DistanceMetric::L2,
+            (_, metric) => metric,
         },
         index: hnsw_params.enabled.then(|| Index {
             tables: IndexTables::new(schema, table, &column.name),
@@ -618,6 +660,14 @@ impl Vec0Tab {
         Ok(found)
     }
 
+    fn vector_source(&self, slot: usize) -> VectorSource<'_> {
+        VectorSource {
+            schema: &self.schema_name,
+            table: &self.table_name,
+            slot,
+        }
+    }
+
     /// Rebuild an index, for `vec_rebuild_hnsw`.
     fn rebuild(&mut self, conn: &Connection, request: &rebuild::Request) -> Result<usize> {
         let slot = self
@@ -627,9 +677,10 @@ impl Vec0Tab {
             .ok_or_else(|| {
                 Error::InvalidParameter(format!("no vector column '{}'", request.column))
             })?;
+        let (schema, table) = (&self.schema_name, &self.table_name);
         let source = VectorSource {
-            schema: &self.schema_name,
-            table: &self.table_name,
+            schema,
+            table,
             slot,
         };
         self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)
@@ -998,6 +1049,7 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
     ) -> rusqlite::Result<(String, Self)> {
         // First, parse arguments and create the base virtual table
         let (sql, vtab) = Self::connect(db, aux, args)?;
+        vtab.columns.iter().try_for_each(check_new_column)?;
 
         // Create shadow tables using raw FFI
         // SAFETY: We're using the raw sqlite3 handle to execute DDL statements
@@ -1080,57 +1132,14 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
         _table_name: &str,
         _flags: c_int,
     ) -> rusqlite::Result<Option<String>> {
-        // Validate HNSW index consistency for each vector column
-        // SAFETY: db is a valid sqlite3 handle from SQLite
-        let conn = unsafe { Connection::from_handle(self.db)? };
-
-        for col in self.columns.iter() {
-            if let ColumnType::Vector { .. } = col.col_type {
-                // Check if HNSW shadow tables exist
-                let nodes_table = format!("{}_{}_hnsw_nodes", self.table_name, col.name);
-                let table_exists: bool = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
-                        [&nodes_table],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|count| count > 0)
-                    .unwrap_or(false);
-
-                if table_exists {
-                    // Basic validation: check that entry_point_rowid is valid
-                    let meta_table = format!("{}_{}_hnsw_meta", self.table_name, col.name);
-                    let entry_point_query = format!(
-                        "SELECT value FROM \"{}\" WHERE key='entry_point_rowid'",
-                        meta_table
-                    );
-
-                    if let Ok(entry_point_str) =
-                        conn.query_row(&entry_point_query, [], |row| row.get::<_, String>(0))
-                        && let Ok(entry_point) = entry_point_str.parse::<i64>()
-                        && entry_point >= 0
-                    {
-                        // Verify the entry point exists in nodes table
-                        let node_check =
-                            format!("SELECT COUNT(*) FROM \"{}\" WHERE rowid=?", nodes_table);
-                        let node_exists: i64 = conn
-                            .query_row(&node_check, [entry_point], |row| row.get(0))
-                            .unwrap_or(0);
-
-                        if node_exists == 0 {
-                            drop(conn);
-                            return Ok(Some(format!(
-                                "HNSW index for column '{}': entry point rowid {} does not exist",
-                                col.name, entry_point
-                            )));
-                        }
-                    }
-                }
+        let conn = self.connection()?;
+        let mut findings = Vec::new();
+        for (slot, column) in self.vectors.iter().enumerate() {
+            if let Some(finding) = column.damage(&conn, &self.vector_source(slot))? {
+                findings.push(format!("column '{}': {finding}", column.name));
             }
         }
-
-        drop(conn);
-        Ok(None) // No errors found
+        Ok((!findings.is_empty()).then(|| findings.join("; ")))
     }
 }
 

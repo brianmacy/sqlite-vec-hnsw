@@ -8,8 +8,8 @@ use crate::hnsw::{HnswMetadata, insert, search};
 use crate::shadow;
 use crate::sql_name::{IndexTables, qualified};
 use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
-use rusqlite::Connection;
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, ToSql};
 
 /// What indexes have always been created with. It is not the 1/ln(M) of `HnswParams`, but close to it for the default M.
 const LEVEL_FACTOR: f64 = 0.28768207245178085;
@@ -83,7 +83,8 @@ impl VectorColumn {
             index.quantization,
         );
         settings.params.level_factor = LEVEL_FACTOR;
-        if let Some(m) = index.m {
+        // Earlier versions created tables with an M that leaves rows without links
+        if let Some(m) = index.m.filter(|&m| m >= 2) {
             settings.params.m = m;
             settings.params.max_m0 = m.saturating_mul(2);
         }
@@ -208,7 +209,11 @@ impl VectorColumn {
         settings.save_to_db(db, &index.tables)?;
 
         let mut count = 0;
-        let mut statement = db.prepare(&source.sql())?;
+        let mut statement = db.prepare(&format!(
+            "SELECT rowid, {} FROM {} ORDER BY rowid",
+            source.column(),
+            source.data_table()
+        ))?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let rowid = row.get(0)?;
@@ -230,6 +235,92 @@ impl VectorColumn {
         }
         Ok(count)
     }
+
+    /// What is wrong with the stored vectors or the index, for `PRAGMA integrity_check`. The first thing found.
+    ///
+    /// An error only when the check cannot be done now.
+    pub fn damage(&self, db: &Connection, source: &VectorSource) -> Result<Option<String>> {
+        let found = self
+            .damaged_vector(db, source)
+            .and_then(|found| match (&self.index, found) {
+                (Some(index), None) => self.damaged_index(db, index),
+                (_, found) => Ok(found),
+            });
+        match found {
+            Err(error) if !is_temporary(&error) => Ok(Some(error.to_string())),
+            found => found,
+        }
+    }
+
+    fn damaged_vector(&self, db: &Connection, source: &VectorSource) -> Result<Option<String>> {
+        // An empty blob is NULL
+        let sql = format!(
+            "SELECT rowid FROM {table} WHERE {column} IS NOT NULL AND \
+             (typeof({column}) <> 'blob' OR length({column}) NOT IN (0, ?)) LIMIT 1",
+            table = source.data_table(),
+            column = source.column(),
+        );
+        let length = self.vec_type.byte_len(self.dimensions) as i64;
+        let row = db.query_row(&sql, [length], |row| row.get(0)).optional()?;
+        Ok(row.map(|rowid: i64| format!("the stored vector of row {rowid} is damaged")))
+    }
+
+    fn damaged_index(&self, db: &Connection, index: &Index) -> Result<Option<String>> {
+        let settings = self.settings(db, index)?;
+        let IndexTables { nodes, edges, .. } = &index.tables;
+        let length = settings
+            .stored_element_type()
+            .byte_len(settings.dimensions as usize) as i64;
+        let damaged: Option<i64> = db
+            .query_row(
+                &format!(
+                    "SELECT rowid FROM {nodes} \
+                     WHERE typeof(vector) <> 'blob' OR length(vector) <> ? LIMIT 1"
+                ),
+                [length],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(rowid) = damaged {
+            return Ok(Some(format!(
+                "the vector of row {rowid} in the HNSW index is damaged"
+            )));
+        }
+        // Whether the table can be read
+        db.query_row(
+            &format!("SELECT count(*) FROM (SELECT * FROM {edges} LIMIT 1)"),
+            [],
+            |_| Ok(()),
+        )?;
+
+        let entry = settings.entry_point_rowid;
+        let exists = |sql: String, params: &[&dyn ToSql]| -> Result<bool> {
+            Ok(db.query_row(&format!("SELECT EXISTS ({sql})"), params, |row| row.get(0))?)
+        };
+        if settings.is_empty() {
+            let has_rows = exists(format!("SELECT 1 FROM {nodes}"), &[])?;
+            return Ok(has_rows.then(|| "the HNSW index has rows but no entry point".to_string()));
+        }
+        let has_entry = exists(format!("SELECT 1 FROM {nodes} WHERE rowid = ?"), &[&entry])?;
+        Ok((!has_entry).then(|| {
+            format!("the entry point of the HNSW index, row {entry}, does not exist in it")
+        }))
+    }
+}
+
+/// Whether the same check can succeed later, or on another connection.
+fn is_temporary(error: &Error) -> bool {
+    let Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = error else {
+        return false;
+    };
+    matches!(
+        code.code,
+        ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::OperationInterrupted
+            | ErrorCode::OutOfMemory
+            | ErrorCode::SystemIoFailure
+    )
 }
 
 /// Where the vectors of a column are stored.
@@ -241,12 +332,12 @@ pub(crate) struct VectorSource<'a> {
 }
 
 impl VectorSource<'_> {
-    fn sql(&self) -> String {
-        format!(
-            "SELECT rowid, vec{:02} FROM {} ORDER BY rowid",
-            self.slot,
-            qualified(self.schema, &format!("{}_data", self.table))
-        )
+    fn data_table(&self) -> String {
+        qualified(self.schema, &format!("{}_data", self.table))
+    }
+
+    fn column(&self) -> String {
+        format!("vec{:02}", self.slot)
     }
 }
 

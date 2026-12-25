@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 # Using forked rusqlite with custom operator support, DB handle access, and integrity check
 # Once PR is merged upstream, switch back to crates.io version
 # Base rusqlite without loadable_extension - tests use this
-rusqlite = { git = "https://github.com/brianmacy/rusqlite", rev = "b5916dd810e1a6c058dd8e5fc4959df6ea911bfd", features = ["vtab", "blob", "functions"] }
+rusqlite = { git = "https://github.com/brianmacy/rusqlite", rev = "37106b4a3dd952c0c6e320d2b5e4265fd7bb2ddb", features = ["vtab", "blob", "functions"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

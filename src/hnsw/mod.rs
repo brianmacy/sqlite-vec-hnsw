@@ -141,6 +141,20 @@ impl HnswMetadata {
             && self.element_type == VectorType::Float32
     }
 
+    /// Whether the index holds the `float` vectors of the table as int8.
+    fn is_quantized(&self) -> bool {
+        self.index_quantization == IndexQuantization::Int8
+            && self.element_type == VectorType::Float32
+    }
+
+    /// The type of the vectors in the index
+    pub fn stored_element_type(&self) -> VectorType {
+        match self.is_quantized() {
+            true => VectorType::Int8,
+            false => self.element_type,
+        }
+    }
+
     /// Get the internal distance metric used for graph operations
     /// For Cosine with normalization, we use L2 internally for numerical stability
     pub fn internal_distance_metric(&self) -> DistanceMetric {
@@ -154,9 +168,7 @@ impl HnswMetadata {
     /// Convert internal L2 distance to the user-requested metric
     /// For Cosine with normalized vectors: cosine_distance = L2² / 2
     pub fn convert_distance_for_output(&self, internal_dist: f32) -> f32 {
-        let is_quantized = self.index_quantization == IndexQuantization::Int8
-            && self.element_type == VectorType::Float32;
-        let distance = match is_quantized {
+        let distance = match self.is_quantized() {
             // The index holds 127 for 1.0
             true => internal_dist / crate::vector::INDEX_INT8_SCALE,
             false => internal_dist,

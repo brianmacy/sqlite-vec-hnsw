@@ -422,7 +422,7 @@ checksum = "52ff2c0fe9bc6cb6b14a0592c2ff4fa9ceb83eea9db979b0487cd054946a2b8f"
 [[package]]
 name = "libsqlite3-sys"
 version = "0.36.0"
-source = "git+https://github.com/brianmacy/rusqlite?rev=b5916dd810e1a6c058dd8e5fc4959df6ea911bfd#b5916dd810e1a6c058dd8e5fc4959df6ea911bfd"
+source = "git+https://github.com/brianmacy/rusqlite?rev=37106b4a3dd952c0c6e320d2b5e4265fd7bb2ddb#37106b4a3dd952c0c6e320d2b5e4265fd7bb2ddb"
 dependencies = [
  "pkg-config",
  "prettyplease",
@@ -627,7 +627,7 @@ dependencies = [
 [[package]]
 name = "rusqlite"
 version = "0.38.0"
-source = "git+https://github.com/brianmacy/rusqlite?rev=b5916dd810e1a6c058dd8e5fc4959df6ea911bfd#b5916dd810e1a6c058dd8e5fc4959df6ea911bfd"
+source = "git+https://github.com/brianmacy/rusqlite?rev=37106b4a3dd952c0c6e320d2b5e4265fd7bb2ddb#37106b4a3dd952c0c6e320d2b5e4265fd7bb2ddb"
 dependencies = [
  "bitflags",
  "fallible-iterator",

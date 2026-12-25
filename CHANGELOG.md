@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A query of the wrong length is an error ("Dimension mismatch") in every search, also in an empty index. A damaged
   vector in the database has an error of its own, "Stored vector is damaged". Both were "Vector parsing error".
 - An index with settings for another type or number of dimensions than its column is an error.
+- `PRAGMA integrity_check` finds damaged vectors and indexes, in all vector columns, and goes on with the next table. It
+  only looked at the layout of an old version, so it found nothing.
 - The index of a table in an attached database, or of a temporary table, is in the database of that table. It was
   created in `main`: two tables with the same name shared one index, dropping one removed the index of the other, and
   the file had no index when it was opened by itself. An index that is still in `main` is not used; run
@@ -70,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `INSERT` of a rowid that exists is an error ("UNIQUE constraint failed"), as for other tables. It replaced the row. Use
   `INSERT OR REPLACE` for that. `INSERT OR IGNORE`, `OR ABORT`, `OR FAIL` and `OR ROLLBACK` do what they say.
+- `CREATE VIRTUAL TABLE` refuses definitions that never worked: `M` below 2 or above 1073741823, 0 dimensions or more
+  than 2147483647, `distance=hamming` on a `float` or `int8` column (it used L2), and `hnsw()` on a `bit` column. Tables
+  that have them still open.
 - `CREATE VIRTUAL TABLE` fails when index tables with the same names already exist, as it does for the other tables
   behind it. It tried to use them.
 - Rust API: functions on an index take an `IndexTables` instead of a table and a column name. Unused parts are gone,
