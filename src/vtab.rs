@@ -1180,8 +1180,10 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
         // SAFETY: called for a write to this table, as it must be
         let mode = unsafe { ffi::sqlite3_vtab_on_conflict(self.db) };
         let replacing = given.is_some() && mode == ffi::SQLITE_REPLACE;
-        // Outside a transaction, this statement is all there is to undo, and SQLite does it
-        let delete = match conn.is_autocommit() {
+        // Outside a transaction, this statement is all there is to undo, and SQLite does it. Without an index, there is only
+        // one write, and nothing to undo when it fails
+        let has_index = self.vectors.iter().any(|column| column.index.is_some());
+        let delete = match conn.is_autocommit() || !has_index {
             true => None,
             false => Some(shadow::prepare_delete(&conn, &schema, &table)?),
         };
