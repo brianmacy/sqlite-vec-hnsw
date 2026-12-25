@@ -83,7 +83,12 @@ pub fn distance<V1: VectorData, V2: VectorData>(
     }?;
     // Not a sum that a wrong vector or an overflow leaves behind. Exact results are rare for others
     let is_plain = distance.is_finite() && distance != 0.0 && distance != 1.0;
-    if is_plain || a.vec_type() != VectorType::Float32 {
+    if a.vec_type() != VectorType::Float32 {
+        return Ok(distance);
+    }
+    let has_exact_squares = metric != DistanceMetric::Cosine
+        || (has_usual_value(a.as_f32_slice()) && has_usual_value(b.as_f32_slice()));
+    if is_plain && has_exact_squares {
         return Ok(distance);
     }
     // A vector with a NaN or infinite value has no distance to anything. NaN has no place in an order, so rank it last.
@@ -98,6 +103,13 @@ pub fn distance<V1: VectorData, V2: VectorData>(
         _ if distance.is_nan() => f32::INFINITY,
         _ => distance,
     })
+}
+
+/// Whether some value is large enough that f32 holds the sum of the squares well. If all are smaller, the squares lose
+/// digits or become 0, and how the distance then comes out depends on the processor. In most vectors, the first value
+/// decides it.
+fn has_usual_value(vector: &[f32]) -> bool {
+    vector.iter().any(|value| value.abs() > 1e-14)
 }
 
 /// The cosine distance, calculated with room for the squares of all f32 values. `None` when a vector is zero.

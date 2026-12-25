@@ -2,6 +2,7 @@
 //! inside one must not end it and let the rest run as SQL.
 
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
 
 fn connection(path: &std::path::Path) -> Connection {
     let db = Connection::open(path).unwrap();
@@ -39,6 +40,9 @@ fn a_quote_in_a_stored_column_name_is_an_error() {
         db.execute_batch("CREATE VIRTUAL TABLE docs USING vec0(vec float[3] hnsw())")
             .unwrap();
         insert(&db, 1, [1.0, 0.0, 0.0]);
+        // The SQLite of macOS protects sqlite_master unless this is off
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+            .unwrap();
         db.execute_batch(
             r#"PRAGMA writable_schema = ON;
                UPDATE sqlite_master SET sql = replace(sql, 'vec float', 'vec"AS" float') WHERE name = 'docs';"#,

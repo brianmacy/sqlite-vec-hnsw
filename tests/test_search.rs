@@ -240,7 +240,8 @@ fn values_that_are_not_finite_do_not_hide_other_rows() {
 #[test]
 fn the_cosine_distance_does_not_depend_on_the_length() {
     for scale in [
-        1.0f32, 1e18, 1e19, 1e20, 1e30, 1e37, 1e-18, 1e-20, 1e-22, 1e-30, 1e-37,
+        1.0f32, 1e18, 1e19, 1e20, 1e30, 1e37, 1e-14, 1e-16, 1e-18, 1e-19, 1e-20, 1e-21, 1e-22,
+        1e-30, 1e-37,
     ] {
         let scaled = |v: [f32; 3]| v.map(|x| x * scale);
         for columns in [INDEXED, PLAIN] {

@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
 
 #[test]
 fn definitions_that_cannot_work_are_refused() {
@@ -50,6 +51,9 @@ fn other_definitions_are_not() {
 /// Change a definition behind the back of the extension, as if an earlier version had made the table.
 fn redefine(path: &std::path::Path, from: &str, to: &str) {
     let db = Connection::open(path).unwrap();
+    // The SQLite of macOS protects sqlite_master unless this is off
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+        .unwrap();
     db.execute_batch(&format!(
         "PRAGMA writable_schema = ON;
          UPDATE sqlite_master SET sql = replace(sql, '{from}', '{to}') WHERE name = 't';
