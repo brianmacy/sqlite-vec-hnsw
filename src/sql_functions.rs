@@ -3,6 +3,7 @@
 use crate::distance::{DistanceMetric, distance};
 use crate::error::{Error, Result};
 use crate::hnsw::HnswParams;
+use crate::hnsw::rebuild::clear_hnsw_tables_internal;
 use crate::sql_name::checked;
 use crate::vector::{Vector, VectorType};
 use rusqlite::Connection;
@@ -435,30 +436,44 @@ fn register_vec_debug(_db: &Connection) -> Result<()> {
     ))
 }
 
-/// Rebuild an index by writing every vector again. Returns how many there were.
+/// Run `work` so that it either happens completely or, on an error, not at all. Works inside a transaction and outside.
+fn all_or_nothing<T>(
+    conn: &Connection,
+    work: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let in_transaction = !conn.is_autocommit();
+    conn.execute_batch("SAVEPOINT vec_all_or_nothing")?;
+    // Outside a transaction the RELEASE is the commit, which can fail too
+    let error = match work() {
+        Ok(value) => match conn.execute_batch("RELEASE vec_all_or_nothing") {
+            Ok(()) => return Ok(value),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    // Some errors make SQLite roll back everything by itself. Otherwise the savepoint must not stay open: later writes
+    // would wait for a commit that never comes.
+    if !conn.is_autocommit() {
+        let undone =
+            conn.execute_batch("ROLLBACK TO vec_all_or_nothing; RELEASE vec_all_or_nothing");
+        if undone.is_err() && !in_transaction {
+            conn.execute_batch("ROLLBACK")?;
+        } else {
+            undone?;
+        }
+    }
+    Err(error)
+}
+
+/// Rebuild an index by adding every vector to it again. Returns how many there were.
 fn rebuild_hnsw(
     conn: &Connection,
     table_name: &str,
     column_name: &str,
     new_m: Option<i32>,
     new_ef_construction: Option<i32>,
-) -> rusqlite::Result<i64> {
-    // Step 1: Count non-NULL vectors
-    let count_query = format!(
-        "SELECT COUNT(*) FROM \"{}\" WHERE \"{}\" IS NOT NULL",
-        table_name, column_name
-    );
-    let vector_count: i64 = conn.query_row(&count_query, [], |row| row.get(0))?;
-
-    // Note: We don't explicitly clear HNSW tables because:
-    // 1. Vec0Tab has cached prepared statements that hold locks
-    // 2. The UPDATE restore operation will clean up old nodes per-rowid
-    // 3. Resetting metadata (entry_point=-1) ensures fresh graph construction
-    let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
-
-    // Step 3: Reset/update metadata (single-row schema)
-    // Build UPDATE with optional new params
-    let mut update_parts = vec![
+) -> rusqlite::Result<usize> {
+    let mut settings = vec![
         "entry_point_rowid = -1".to_string(),
         "entry_point_level = -1".to_string(),
         "num_nodes = 0".to_string(),
@@ -466,46 +481,28 @@ fn rebuild_hnsw(
         format!("max_level = {}", HnswParams::default().max_level),
     ];
     if let Some(m) = new_m {
-        update_parts.push(format!("m = {}", m));
-        update_parts.push(format!("max_m0 = {}", m * 2));
+        settings.push(format!("m = {}", m));
+        settings.push(format!("max_m0 = {}", m * 2));
     }
     if let Some(ef) = new_ef_construction {
-        update_parts.push(format!("ef_construction = {}", ef));
+        settings.push(format!("ef_construction = {}", ef));
     }
+    let settings = settings.join(", ");
     conn.execute(
-        &format!(
-            "UPDATE \"{}\" SET {} WHERE id = 1",
-            meta_table,
-            update_parts.join(", ")
-        ),
+        &format!("UPDATE \"{table_name}_{column_name}_hnsw_meta\" SET {settings} WHERE id = 1"),
         [],
     )?;
+    clear_hnsw_tables_internal(conn, table_name, column_name)
+        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
 
-    // Step 4: Trigger rebuild by copying to temp, delete, and re-insert
-    // This causes all vectors to be re-inserted through the HNSW insert path
-    conn.execute(
-        &format!("CREATE TEMP TABLE _rebuild_temp AS SELECT rowid, \"{}\" FROM \"{}\" WHERE \"{}\" IS NOT NULL",
-            column_name, table_name, column_name),
-        []
-    )?;
-
+    // Writing a vector, even the same one, adds it to the index. No temporary table: SQLite refuses to drop one while
+    // another statement on the connection is reading.
     conn.execute(
         &format!(
-            "UPDATE \"{}\" SET \"{}\" = NULL WHERE \"{}\" IS NOT NULL",
-            table_name, column_name, column_name
+            "UPDATE \"{table_name}\" SET \"{column_name}\" = \"{column_name}\" WHERE \"{column_name}\" IS NOT NULL"
         ),
         [],
-    )?;
-
-    conn.execute(
-        &format!("UPDATE \"{}\" SET \"{}\" = (SELECT \"{}\" FROM _rebuild_temp WHERE _rebuild_temp.rowid = \"{}\".rowid) WHERE rowid IN (SELECT rowid FROM _rebuild_temp)",
-            table_name, column_name, column_name, table_name),
-        []
-    )?;
-
-    conn.execute("DROP TABLE _rebuild_temp", [])?;
-
-    Ok(vector_count)
+    )
 }
 
 fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
@@ -550,14 +547,9 @@ fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
             // Get database connection using Context::get_connection()
             let conn = unsafe { ctx.get_connection()? };
 
-            // The vectors are cleared and written again: a failure on the way must not lose them
-            conn.execute_batch("SAVEPOINT vec_rebuild_hnsw")?;
-            let rebuilt = rebuild_hnsw(&conn, &table_name, &column_name, new_m, new_ef_construction);
-            if rebuilt.is_err() {
-                conn.execute_batch("ROLLBACK TO vec_rebuild_hnsw")?;
-            }
-            conn.execute_batch("RELEASE vec_rebuild_hnsw")?;
-            let vector_count = rebuilt?;
+            let vector_count = all_or_nothing(&conn, || {
+                rebuild_hnsw(&conn, &table_name, &column_name, new_m, new_ef_construction)
+            })?;
 
             Ok(format!("Rebuilt HNSW index for {}.{}: {} vectors", table_name, column_name, vector_count))
         },

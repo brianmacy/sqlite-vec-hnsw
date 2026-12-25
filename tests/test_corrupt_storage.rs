@@ -127,18 +127,28 @@ fn unusual_index_settings_still_work() {
 fn vectors_that_are_not_numbers_come_last() {
     for value in ["0000C07F", "0000C0FF", "0000807F"] {
         for metric in ["cosine", "l2", "l1"] {
-            let db = damaged(
-                &format!("v float[3] hnsw(distance={metric})"),
-                &format!(
-                    "UPDATE t_v_hnsw_nodes SET vector = x'{value}0000803F00000040' WHERE rowid % 3 = 1"
-                ),
-            );
-            let rows = search(&db, &query()).unwrap();
-            assert_eq!(rows.len(), 3);
-            assert!(
-                rows.iter().all(|row| row % 3 != 1),
-                "{value}, {metric}: {rows:?}"
-            );
+            for index in [true, false] {
+                let column = if index {
+                    format!("v float[3] hnsw(distance={metric})")
+                } else {
+                    "v float[3]".to_string()
+                };
+                let target = if index {
+                    "t_v_hnsw_nodes SET vector"
+                } else {
+                    "t_data SET vec00"
+                };
+                let db = damaged(
+                    &column,
+                    &format!("UPDATE {target} = x'{value}0000803F00000040' WHERE rowid % 3 = 1"),
+                );
+                let rows = search(&db, &query()).unwrap();
+                assert_eq!(rows.len(), 3);
+                assert!(
+                    rows.iter().all(|row| row % 3 != 1),
+                    "{value}, {metric}, index {index}: {rows:?}"
+                );
+            }
         }
     }
 }
@@ -275,4 +285,71 @@ fn a_query_of_the_wrong_length_is_an_error() {
             );
         }
     }
+}
+
+fn rebuild(db: &Connection) -> Result<String> {
+    db.query_row("SELECT vec_rebuild_hnsw('t', 'v')", [], |r| r.get(0))
+}
+
+#[test]
+fn rebuild_counts_and_keeps_every_vector() {
+    let db = damaged(INDEXED, "");
+    assert!(rebuild(&db).unwrap().contains(&format!("{ROWS} vectors")));
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() as usize;
+    assert_eq!(count("SELECT num_nodes FROM t_v_hnsw_meta"), ROWS);
+    assert_eq!(count("SELECT count(*) FROM t_v_hnsw_nodes"), ROWS);
+}
+
+/// The commit is the last step of a rebuild. When it failed, the connection stayed in a transaction, and what it wrote
+/// after that was lost.
+#[test]
+fn a_rebuild_that_cannot_commit_leaves_no_transaction_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let db = Connection::open(&path).unwrap();
+    init(&db).unwrap();
+    db.busy_timeout(std::time::Duration::ZERO).unwrap();
+    db.execute_batch(&format!("CREATE VIRTUAL TABLE t USING vec0({INDEXED})"))
+        .unwrap();
+    for i in 0..5 {
+        insert(&db, i).unwrap();
+    }
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM sqlite_master;")
+        .unwrap();
+    assert!(rebuild(&db).is_err());
+    assert!(db.is_autocommit());
+    reader.execute_batch("COMMIT").unwrap();
+
+    insert(&db, 5).unwrap();
+    drop(db);
+    let rows: i64 = reader
+        .query_row("SELECT count(*) FROM t_data", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 6);
+}
+
+#[test]
+fn rebuild_while_another_statement_reads() {
+    let db = damaged(
+        INDEXED,
+        "CREATE TABLE o (x); INSERT INTO o VALUES (1), (2), (3);",
+    );
+    for sql in ["SELECT x FROM o", "SELECT rowid FROM t"] {
+        let mut statement = db.prepare(sql).unwrap();
+        let mut rows = statement.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        rebuild(&db).unwrap();
+        assert!(rows.next().unwrap().is_some());
+    }
+    let rebuilt: usize = db
+        .prepare("SELECT vec_rebuild_hnsw('t', 'v') FROM o")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .count();
+    assert_eq!(rebuilt, 3);
+    assert_eq!(search(&db, &query()).unwrap().len(), 3);
 }

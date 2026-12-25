@@ -82,7 +82,12 @@ pub fn distance<V1: VectorData, V2: VectorData>(
         ))),
     }?;
     // A vector with a NaN or infinite value has no distance to anything. NaN has no place in an order, so rank it last.
-    Ok(if distance.is_nan() {
+    // The cosine distance of such a vector can come out as 0, which would rank it first.
+    let finite = |v: &[f32]| v.iter().all(|value| value.is_finite());
+    let zero_by_mistake = distance == 0.0
+        && a.vec_type() == VectorType::Float32
+        && !(finite(a.as_f32_slice()) && finite(b.as_f32_slice()));
+    Ok(if distance.is_nan() || zero_by_mistake {
         f32::INFINITY
     } else {
         distance
