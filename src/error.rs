@@ -1,5 +1,6 @@
 //! Error types for sqlite-vec-hnsw
 
+use rusqlite::ErrorCode;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -9,6 +10,10 @@ pub enum Error {
 
     #[error("Vector parsing error: {0}")]
     InvalidVectorFormat(String),
+
+    /// What is in the database file cannot be a vector of its column
+    #[error("Stored vector is damaged: {0}")]
+    DamagedVector(String),
 
     #[error("Dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch { expected: usize, actual: usize },
@@ -36,3 +41,27 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Error> for rusqlite::Error {
+    /// The error to give to SQLite. One that comes from SQLite keeps its code: SQLite and programs treat an interrupt, a
+    /// lock or a full disk differently from other errors.
+    ///
+    /// Except for a constraint. On one of our own tables it is not a conflict of the row being written, but SQLite would
+    /// take it for that, and ignore it for `INSERT OR IGNORE`.
+    fn from(error: Error) -> Self {
+        let text = error.to_string();
+        match error {
+            Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.code != ErrorCode::ConstraintViolation =>
+            {
+                rusqlite::Error::SqliteFailure(code, Some(text))
+            }
+            other => rusqlite::Error::UserFunctionError(Box::new(other)),
+        }
+    }
+}
+
+/// Whether a statement failed because a table does not exist.
+pub(crate) fn is_missing_table(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message.starts_with("no such table"))
+}

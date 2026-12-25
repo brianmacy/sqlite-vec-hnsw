@@ -6,6 +6,7 @@
 use crate::distance;
 use crate::error::{Error, Result};
 use crate::hnsw::HnswMetadata;
+use crate::hnsw::insert::index_vector;
 use crate::hnsw::statements::{HnswStmtCache, NODES_PER_BATCH};
 use crate::hnsw::storage;
 use crate::sql_name::IndexTables;
@@ -272,25 +273,7 @@ pub fn search_hnsw(
 
     let ef = ef_search.unwrap_or(metadata.params.ef_search).max(k as i32);
 
-    // Parse query vector
-    let mut query_vec = Vector::from_blob(
-        query_vector,
-        metadata.element_type,
-        metadata.dimensions as usize,
-    )?;
-
-    // Normalize query vector if using Cosine distance (to match normalized stored vectors)
-    if metadata.normalize_vectors && metadata.element_type == VectorType::Float32 {
-        query_vec = query_vec.normalize()?;
-    }
-
-    // Optionally quantize query vector to match index storage
-    let query_vec = match metadata.index_quantization {
-        IndexQuantization::Int8 if metadata.element_type == VectorType::Float32 => {
-            query_vec.quantize_int8_for_index()?
-        }
-        _ => query_vec,
-    };
+    let query_vec = index_vector(metadata, query_vector)?;
 
     // Create search context
     let ctx = SearchContext {

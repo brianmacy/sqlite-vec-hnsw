@@ -250,13 +250,42 @@ fn would_survive_prune(
 /// 5. Create bidirectional edges
 /// 6. Prune edges to maintain M connections
 /// 7. Update entry point if new node has higher level
-#[allow(clippy::collapsible_if)]
 pub fn insert_hnsw(
     db: &Connection,
     metadata: &mut HnswMetadata,
     tables: &IndexTables,
     rowid: i64,
     vector: &[u8],
+    stmt_cache: Option<&HnswStmtCache>,
+) -> Result<()> {
+    let vector = index_vector(metadata, vector)?;
+    insert_index_vector(db, metadata, tables, rowid, &vector, stmt_cache)
+}
+
+/// The form of a vector that the index stores and compares: normalized for the cosine distance, then quantized if the
+/// index is.
+pub(crate) fn index_vector(metadata: &HnswMetadata, vector: &[u8]) -> Result<Vector> {
+    let mut vector =
+        Vector::from_blob(vector, metadata.element_type, metadata.dimensions as usize)?;
+    if metadata.element_type == VectorType::Float32 {
+        // Allows L2 distances inside, which are cheaper
+        if metadata.normalize_vectors {
+            vector = vector.normalize()?;
+        }
+        if metadata.index_quantization == IndexQuantization::Int8 {
+            vector = vector.quantize_int8_for_index()?;
+        }
+    }
+    Ok(vector)
+}
+
+/// Insert what [`index_vector`] made.
+pub(crate) fn insert_index_vector(
+    db: &Connection,
+    metadata: &mut HnswMetadata,
+    tables: &IndexTables,
+    rowid: i64,
+    vector: &Vector,
     stmt_cache: Option<&HnswStmtCache>,
 ) -> Result<()> {
     // Refresh entry point from database (multi-connection safety)
@@ -271,33 +300,16 @@ pub fn insert_hnsw(
     // Generate level for new node
     let level = generate_level(metadata);
 
-    // Normalize vector if using Cosine distance (enables L2 internal for better performance)
-    let normalized_vector: Option<Vec<u8>>;
-    let vector = if metadata.normalize_vectors && metadata.element_type == VectorType::Float32 {
-        let float_vec =
-            Vector::from_blob(vector, VectorType::Float32, metadata.dimensions as usize)?;
-        let normalized = float_vec.normalize()?;
-        normalized_vector = Some(normalized.as_bytes().to_vec());
-        normalized_vector.as_ref().unwrap().as_slice()
-    } else {
-        vector
-    };
-
-    // Quantize vector for HNSW index storage if configured
-    let index_vector: std::borrow::Cow<'_, [u8]> = match metadata.index_quantization {
-        IndexQuantization::Int8 if metadata.element_type == VectorType::Float32 => {
-            // Parse float32 vector and quantize to int8
-            let float_vec =
-                Vector::from_blob(vector, VectorType::Float32, metadata.dimensions as usize)?;
-            let quantized = float_vec.quantize_int8_for_index()?;
-            std::borrow::Cow::Owned(quantized.as_bytes().to_vec())
-        }
-        _ => std::borrow::Cow::Borrowed(vector),
-    };
-
     // Insert node into shadow table (possibly quantized)
     let insert_node_stmt = stmt_cache.map(|c| c.insert_node);
-    storage::insert_node(db, tables, rowid, level, &index_vector, insert_node_stmt)?;
+    storage::insert_node(
+        db,
+        tables,
+        rowid,
+        level,
+        vector.as_bytes(),
+        insert_node_stmt,
+    )?;
 
     // Handle first node case
     if metadata.entry_point_rowid == -1 {
@@ -317,21 +329,6 @@ pub fn insert_hnsw(
         return Ok(());
     }
 
-    // Parse and optionally quantize vector for distance calculations during HNSW search
-    // The search vector must match the stored node vector type (may be quantized)
-    let new_vec = match metadata.index_quantization {
-        IndexQuantization::Int8 if metadata.element_type == VectorType::Float32 => {
-            // Parse as float32, then quantize to int8 to match stored vectors
-            let float_vec =
-                Vector::from_blob(vector, VectorType::Float32, metadata.dimensions as usize)?;
-            float_vec.quantize_int8_for_index()?
-        }
-        _ => {
-            // No quantization - use as-is
-            Vector::from_blob(vector, metadata.element_type, metadata.dimensions as usize)?
-        }
-    };
-
     // Find insertion points by searching from entry point down
     let mut current_nearest = metadata.entry_point_rowid;
 
@@ -340,7 +337,7 @@ pub fn insert_hnsw(
         db,
         metadata,
         tables,
-        query_vec: &new_vec,
+        query_vec: vector,
         stmt_cache,
     };
 
@@ -437,7 +434,7 @@ pub fn insert_hnsw(
                 lv,
                 max_connections,
                 metadata,
-                &new_vec,
+                vector,
                 stmt_cache,
             )?;
             #[cfg(feature = "timing")]

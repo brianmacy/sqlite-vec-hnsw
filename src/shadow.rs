@@ -9,7 +9,7 @@
 
 use crate::error::{Error, Result};
 use crate::sql_name::{IndexTables, qualified};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Statement, ToSql};
 
 /// Definition of a vector column for the _data table
 #[derive(Debug, Clone)]
@@ -153,13 +153,13 @@ pub fn is_shadow_table(name: &str) -> bool {
     SHADOWS.iter().any(|&suffix| name.ends_with(suffix))
 }
 
-/// Insert a row into the unified _data table
+/// Insert a row into the unified _data table. An error if the rowid is taken.
 ///
 /// # Arguments
 /// * `db` - Database connection
 /// * `schema` - Schema name
 /// * `table_name` - Table name
-/// * `rowid` - Row ID
+/// * `rowid` - Rowid for the new row
 /// * `vectors` - Vector data as bytes (one per vector column)
 /// * `columns` - Non-vector column values
 pub fn insert_row(
@@ -168,41 +168,48 @@ pub fn insert_row(
     table_name: &str,
     rowid: i64,
     vectors: &[&[u8]],
-    columns: &[rusqlite::types::Value],
+    columns: &[impl ToSql],
 ) -> Result<()> {
-    let data_table = format!("{}_data", table_name);
+    write_row(db, "INSERT", schema, table_name, rowid, vectors, columns)
+}
 
-    // Build column names and placeholders
-    let mut col_names = String::from("rowid");
-    let mut placeholders = String::from("?");
+/// Like [`insert_row`], but the new row takes the place of one with the same rowid.
+pub fn replace_row(
+    db: &Connection,
+    schema: &str,
+    table_name: &str,
+    rowid: i64,
+    vectors: &[&[u8]],
+    columns: &[impl ToSql],
+) -> Result<()> {
+    write_row(db, "REPLACE", schema, table_name, rowid, vectors, columns)
+}
 
-    for i in 0..vectors.len() {
-        col_names.push_str(&format!(", vec{:02}", i));
-        placeholders.push_str(", ?");
+fn write_row(
+    db: &Connection,
+    verb: &str,
+    schema: &str,
+    table_name: &str,
+    rowid: i64,
+    vectors: &[&[u8]],
+    columns: &[impl ToSql],
+) -> Result<()> {
+    let mut names = String::from("rowid");
+    let mut params: Vec<&dyn ToSql> = vec![&rowid];
+    for (i, vector) in vectors.iter().enumerate() {
+        names.push_str(&format!(", vec{i:02}"));
+        params.push(vector);
     }
-
-    for i in 0..columns.len() {
-        col_names.push_str(&format!(", col{:02}", i));
-        placeholders.push_str(", ?");
+    for (i, column) in columns.iter().enumerate() {
+        names.push_str(&format!(", col{i:02}"));
+        params.push(column);
     }
-
-    let insert_sql = format!(
-        "INSERT OR REPLACE INTO \"{}\".\"{}\" ({}) VALUES ({})",
-        schema, data_table, col_names, placeholders
-    );
-
-    // Build parameter list
-    let mut params: Vec<rusqlite::types::Value> = vec![rowid.into()];
-    for v in vectors {
-        params.push(rusqlite::types::Value::Blob(v.to_vec()));
-    }
-    for c in columns {
-        params.push(c.clone());
-    }
-
-    db.execute(&insert_sql, rusqlite::params_from_iter(params))
-        .map_err(Error::Sqlite)?;
-
+    let table = qualified(schema, &format!("{table_name}_data"));
+    let slots = vec!["?"; params.len()].join(", ");
+    db.execute(
+        &format!("{verb} INTO {table} ({names}) VALUES ({slots})"),
+        params.as_slice(),
+    )?;
     Ok(())
 }
 
@@ -287,46 +294,42 @@ pub fn update_row(
     table_name: &str,
     rowid: i64,
     vectors: &[Option<&[u8]>],
-    columns: &[Option<rusqlite::types::Value>],
+    columns: &[Option<impl ToSql>],
 ) -> Result<()> {
-    let data_table = format!("{}_data", table_name);
-
-    // Build SET clause and parameters
-    let mut set_clauses = Vec::new();
-    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-
-    for (i, v) in vectors.iter().enumerate() {
-        if let Some(data) = v {
-            set_clauses.push(format!("vec{:02} = ?", i));
-            params.push(rusqlite::types::Value::Blob(data.to_vec()));
+    let mut changes = Vec::new();
+    let mut params: Vec<&dyn ToSql> = Vec::new();
+    for (i, vector) in vectors.iter().enumerate() {
+        if let Some(vector) = vector {
+            changes.push(format!("vec{i:02} = ?"));
+            params.push(vector);
         }
     }
-
-    for (i, c) in columns.iter().enumerate() {
-        if let Some(val) = c {
-            set_clauses.push(format!("col{:02} = ?", i));
-            params.push(val.clone());
+    for (i, column) in columns.iter().enumerate() {
+        if let Some(column) = column {
+            changes.push(format!("col{i:02} = ?"));
+            params.push(column);
         }
     }
-
-    if set_clauses.is_empty() {
-        return Ok(()); // Nothing to update
+    if changes.is_empty() {
+        return Ok(());
     }
-
-    // Add rowid for WHERE clause
-    params.push(rowid.into());
-
-    let update_sql = format!(
-        "UPDATE \"{}\".\"{}\" SET {} WHERE rowid = ?",
-        schema,
-        data_table,
-        set_clauses.join(", ")
-    );
-
-    db.execute(&update_sql, rusqlite::params_from_iter(params))
-        .map_err(Error::Sqlite)?;
-
+    params.push(&rowid);
+    let table = qualified(schema, &format!("{table_name}_data"));
+    db.execute(
+        &format!("UPDATE {table} SET {} WHERE rowid = ?", changes.join(", ")),
+        params.as_slice(),
+    )?;
     Ok(())
+}
+
+/// A statement that deletes the row of the _data table with the rowid it is given.
+pub(crate) fn prepare_delete<'a>(
+    db: &'a Connection,
+    schema: &str,
+    table_name: &str,
+) -> Result<Statement<'a>> {
+    let table = qualified(schema, &format!("{table_name}_data"));
+    Ok(db.prepare(&format!("DELETE FROM {table} WHERE rowid = ?"))?)
 }
 
 /// Delete a row from the unified _data table
@@ -622,7 +625,15 @@ mod tests {
         let vector = [1.0f32, 2.0, 3.0, 4.0];
         let vector_bytes: Vec<u8> = vector.iter().flat_map(|f| f.to_le_bytes()).collect();
 
-        insert_row(&db, "main", "test_table", 1, &[&vector_bytes], &[]).unwrap();
+        insert_row(
+            &db,
+            "main",
+            "test_table",
+            1,
+            &[&vector_bytes],
+            &[] as &[i64],
+        )
+        .unwrap();
 
         // Verify it exists
         assert!(row_exists(&db, "main", "test_table", 1).unwrap());
@@ -652,9 +663,33 @@ mod tests {
         let vector = [1.0f32, 2.0, 3.0, 4.0];
         let vector_bytes: Vec<u8> = vector.iter().flat_map(|f| f.to_le_bytes()).collect();
 
-        insert_row(&db, "main", "test_table", 1, &[&vector_bytes], &[]).unwrap();
-        insert_row(&db, "main", "test_table", 5, &[&vector_bytes], &[]).unwrap();
-        insert_row(&db, "main", "test_table", 10, &[&vector_bytes], &[]).unwrap();
+        insert_row(
+            &db,
+            "main",
+            "test_table",
+            1,
+            &[&vector_bytes],
+            &[] as &[i64],
+        )
+        .unwrap();
+        insert_row(
+            &db,
+            "main",
+            "test_table",
+            5,
+            &[&vector_bytes],
+            &[] as &[i64],
+        )
+        .unwrap();
+        insert_row(
+            &db,
+            "main",
+            "test_table",
+            10,
+            &[&vector_bytes],
+            &[] as &[i64],
+        )
+        .unwrap();
 
         // Get all rowids
         let rowids = get_all_rowids(&db, "main", "test_table").unwrap();
@@ -682,13 +717,29 @@ mod tests {
         let vector = [1.0f32, 2.0, 3.0, 4.0];
         let vector_bytes: Vec<u8> = vector.iter().flat_map(|f| f.to_le_bytes()).collect();
 
-        insert_row(&db, "main", "test_table", 1, &[&vector_bytes], &[]).unwrap();
+        insert_row(
+            &db,
+            "main",
+            "test_table",
+            1,
+            &[&vector_bytes],
+            &[] as &[i64],
+        )
+        .unwrap();
 
         // Should return 2
         assert_eq!(next_rowid(&db, "main", "test_table").unwrap(), 2);
 
         // Insert at rowid 10
-        insert_row(&db, "main", "test_table", 10, &[&vector_bytes], &[]).unwrap();
+        insert_row(
+            &db,
+            "main",
+            "test_table",
+            10,
+            &[&vector_bytes],
+            &[] as &[i64],
+        )
+        .unwrap();
 
         // Should return 11
         assert_eq!(next_rowid(&db, "main", "test_table").unwrap(), 11);

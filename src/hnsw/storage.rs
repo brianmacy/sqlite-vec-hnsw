@@ -8,7 +8,7 @@
 //! statement reset. This ensures shared-cache locks are released even on error paths.
 
 use crate::connection_ext::step_error;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, is_missing_table};
 use crate::sql_name::IndexTables;
 use crate::vtab::StmtHandleGuard;
 use rusqlite::{Connection, OptionalExtension, ffi};
@@ -27,6 +27,9 @@ unsafe fn column_blob(stmt: *mut ffi::sqlite3_stmt, column: i32) -> Vec<u8> {
         std::slice::from_raw_parts(data, len).to_vec()
     }
 }
+
+/// A link between two nodes: from, to, level, distance
+pub type Edge = (i64, i64, i32, f32);
 
 /// HNSW node data
 #[derive(Debug, Clone)]
@@ -325,11 +328,7 @@ pub fn insert_edge(
 /// Insert multiple edges in a single batch operation
 /// Uses multi-row INSERT for efficiency: INSERT INTO edges VALUES (?,?,?,?),(?,?,?,?),...
 /// Now includes distance for O(1) prune operations
-pub fn insert_edges_batch(
-    db: &Connection,
-    tables: &IndexTables,
-    edges: &[(i64, i64, i32, f32)], // (from_rowid, to_rowid, level, distance)
-) -> Result<()> {
+pub fn insert_edges_batch(db: &Connection, tables: &IndexTables, edges: &[Edge]) -> Result<()> {
     if edges.is_empty() {
         return Ok(());
     }
@@ -596,6 +595,75 @@ pub fn fetch_neighbor_nodes_joined(
         .map_err(Error::Sqlite)?;
 
     Ok(nodes)
+}
+
+/// Whether the index has a row with exactly this vector.
+pub(crate) fn has_node(
+    db: &Connection,
+    tables: &IndexTables,
+    rowid: i64,
+    vector: &[u8],
+) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE rowid = ? AND vector = ?)",
+        tables.nodes
+    );
+    Ok(db.query_row(&sql, rusqlite::params![rowid, vector], |row| row.get(0))?)
+}
+
+/// All links from and to a row.
+pub(crate) fn fetch_edges(db: &Connection, tables: &IndexTables, rowid: i64) -> Result<Vec<Edge>> {
+    let sql = format!(
+        "SELECT from_rowid, to_rowid, level, distance FROM {} WHERE from_rowid = ?1 OR to_rowid = ?1",
+        tables.edges
+    );
+    let mut statement = db.prepare(&sql)?;
+    let edges = statement.query_map([rowid], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    Ok(edges.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Take a row out of an index: its node, all links from and to it, and its place as the row where searches start.
+///
+/// Also works when the row has no node, on an index with damaged settings, and when tables of the index are missing, so
+/// that rows can always be deleted. The first statement writes: SQLite undoes the whole transaction when that is
+/// interrupted, but not when a read is.
+pub(crate) fn remove_node(db: &Connection, tables: &IndexTables, rowid: i64) -> Result<()> {
+    let IndexTables { meta, nodes, edges } = tables;
+    let removed =
+        unless_missing(db.execute(&format!("DELETE FROM {nodes} WHERE rowid = ?"), [rowid]))?;
+    unless_missing(db.execute(
+        &format!("DELETE FROM {edges} WHERE from_rowid = ?1 OR to_rowid = ?1"),
+        [rowid],
+    ))?;
+    // Another row on the highest level takes the place of the one where searches start
+    let next = |column: &str| {
+        format!(
+            "CASE entry_point_rowid WHEN ?1 \
+             THEN coalesce((SELECT {column} FROM {nodes} ORDER BY level DESC, rowid LIMIT 1), -1) \
+             ELSE entry_point_{column} END"
+        )
+    };
+    unless_missing(db.execute(
+        &format!(
+            "UPDATE {meta} SET num_nodes = max(num_nodes - ?2, 0), \
+             hnsw_version = (hnsw_version + 1) & 9223372036854775807, \
+             entry_point_rowid = {}, entry_point_level = {} WHERE id = 1",
+            next("rowid"),
+            next("level")
+        ),
+        rusqlite::params![rowid, removed as i64],
+    ))?;
+    Ok(())
+}
+
+/// The number of changed rows; none when the table does not exist.
+fn unless_missing(changed: rusqlite::Result<usize>) -> Result<usize> {
+    match changed {
+        Err(error) if is_missing_table(&error) => Ok(0),
+        changed => Ok(changed?),
+    }
 }
 
 /// Count total nodes in the index

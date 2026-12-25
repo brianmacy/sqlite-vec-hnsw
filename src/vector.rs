@@ -57,16 +57,16 @@ impl VectorType {
 
     /// An error unless `blob` is exactly as long as `dimensions` values of this type
     #[inline]
-    fn check_len(self, blob: &[u8], dimensions: usize) -> Result<()> {
+    fn check_len(self, blob: &[u8], dimensions: usize) -> std::result::Result<(), String> {
         let expected = self.byte_len(dimensions);
         if blob.len() == expected {
             return Ok(());
         }
-        Err(Error::InvalidVectorFormat(format!(
+        Err(format!(
             "expected {expected} bytes for {dimensions} {} values, got {}",
             self.as_str(),
             blob.len()
-        )))
+        ))
     }
 }
 
@@ -156,10 +156,13 @@ pub struct VectorRef<'a> {
 impl<'a> VectorRef<'a> {
     /// Create a borrowed vector reference from a byte slice
     ///
-    /// This is zero-copy - no allocation occurs. An error if the slice has the wrong length.
+    /// This is zero-copy - no allocation occurs. The slice is what a table holds: an error of its own if it has the wrong
+    /// length, as opposed to a wrong vector from the user.
     #[inline]
     pub fn from_blob(blob: &'a [u8], vec_type: VectorType, dimensions: usize) -> Result<Self> {
-        vec_type.check_len(blob, dimensions)?;
+        vec_type
+            .check_len(blob, dimensions)
+            .map_err(Error::DamagedVector)?;
         Ok(VectorRef {
             vec_type,
             dimensions,
@@ -287,7 +290,9 @@ impl Vector {
 
     /// Create vector from binary blob. An error if the blob has the wrong length.
     pub fn from_blob(blob: &[u8], vec_type: VectorType, dimensions: usize) -> Result<Self> {
-        vec_type.check_len(blob, dimensions)?;
+        vec_type
+            .check_len(blob, dimensions)
+            .map_err(Error::InvalidVectorFormat)?;
         Ok(Vector {
             vec_type,
             dimensions,

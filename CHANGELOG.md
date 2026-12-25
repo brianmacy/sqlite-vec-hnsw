@@ -17,6 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A write that fails says so and changes nothing. `UPDATE` and `DELETE` reported success when the index could not be
+  changed, or when they were interrupted, and an `INSERT` inside a transaction could leave the row without its place in
+  the index.
+- Deleting or changing the row where searches of an index start no longer empties all searches of it. The number of rows
+  that the index keeps is correct, and links to deleted rows are gone.
+- `INSERT OR REPLACE` takes the old vector out of the index. It stayed there, and the row was found for it.
+- Setting a vector to NULL stores NULL and takes the row out of the index. The old vector stayed in both.
+- `UPDATE` only works on the vectors that the statement sets. It added every vector of the row to its index again. On
+  SQLite before 3.37 it still reads and writes all columns, but leaves the index alone for a vector that is the same.
+- Text that is not valid UTF-8 keeps its bytes. It read as an empty text, and an `UPDATE` of another column stored that.
+- `vec_rebuild_hnsw` repairs an index in any state, also one with missing tables or settings. It takes the settings from
+  the definition of the table, and keeps the parameters of an earlier rebuild.
+- An interrupted `vec_rebuild_hnsw` left a transaction open, and what was written after it was lost when the program
+  closed the database. An interrupt or a lock has its own error code.
+- A search uses the vector column it names. It always used the first one, and gave wrong rows or an error.
 - The index of a table in an attached database, or of a temporary table, is in the database of that table. It was
   created in `main`: two tables with the same name shared one index, dropping one removed the index of the other, and
   the file had no index when it was opened by itself. An index that is still in `main` is not used; run
@@ -40,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quoted column name (`"vec" float[3] hnsw()`) works with an HNSW index. It gave a syntax error.
 
 ### Changed
+- `INSERT` of a rowid that exists is an error ("UNIQUE constraint failed"), as for other tables. It replaced the row. Use
+  `INSERT OR REPLACE` for that. `INSERT OR IGNORE`, `OR ABORT`, `OR FAIL` and `OR ROLLBACK` do what they say.
 - `CREATE VIRTUAL TABLE` fails when index tables with the same names already exist, as it does for the other tables
   behind it. It tried to use them.
 - Rust API: functions on an index take an `IndexTables` instead of a table and a column name. Unused parts are gone,

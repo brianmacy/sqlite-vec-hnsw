@@ -297,6 +297,38 @@ impl HnswMetadata {
         }
     }
 
+    /// Take over what was chosen for this index after its table was created, unless it cannot be right: the parameters
+    /// given to `vec_rebuild_hnsw`, and the search size.
+    pub(crate) fn keep_choices(&mut self, db: &Connection, tables: &IndexTables) -> Result<()> {
+        let sql = format!(
+            "SELECT m, max_m0, ef_construction, ef_search FROM {} WHERE id = 1",
+            tables.meta
+        );
+        let stored: Option<[Option<i32>; 4]> = db
+            .query_row(&sql, [], |row| {
+                // A value of another type is damaged
+                Ok([0, 1, 2, 3].map(|column| row.get(column).ok()))
+            })
+            .optional()?;
+        let Some([m, max_m0, ef_construction, ef_search]) = stored else {
+            return Ok(());
+        };
+        if let (Some(m), Some(max_m0)) = (m, max_m0)
+            && m >= 2
+            && max_m0 >= 4
+        {
+            self.params.m = m;
+            self.params.max_m0 = max_m0;
+        }
+        if let Some(ef_construction) = ef_construction.filter(|&ef| ef >= 0) {
+            self.params.ef_construction = ef_construction;
+        }
+        if let Some(ef_search) = ef_search.filter(|&ef| ef >= 0) {
+            self.params.ef_search = ef_search;
+        }
+        Ok(())
+    }
+
     /// Save metadata to shadow table (single row schema)
     pub fn save_to_db(&self, db: &Connection, tables: &IndexTables) -> Result<()> {
         // Single INSERT OR REPLACE for all metadata
@@ -449,11 +481,12 @@ impl HnswMetadata {
             .ok_or_else(|| Error::InvalidParameter("null statement".to_string()))?;
 
         let rc = ffi::sqlite3_step(guard.as_ptr());
-        if rc == ffi::SQLITE_ROW {
-            self.entry_point_rowid = ffi::sqlite3_column_int64(guard.as_ptr(), 0);
-            self.entry_point_level = ffi::sqlite3_column_int(guard.as_ptr(), 1);
-            self.num_nodes = ffi::sqlite3_column_int(guard.as_ptr(), 2);
+        if rc != ffi::SQLITE_ROW {
+            return Err(crate::connection_ext::step_error(guard.as_ptr(), rc));
         }
+        self.entry_point_rowid = ffi::sqlite3_column_int64(guard.as_ptr(), 0);
+        self.entry_point_level = ffi::sqlite3_column_int(guard.as_ptr(), 1);
+        self.num_nodes = ffi::sqlite3_column_int(guard.as_ptr(), 2);
         // Guard drops here, automatically resets statement
 
         self.check()

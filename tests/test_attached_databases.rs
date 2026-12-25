@@ -175,3 +175,31 @@ fn a_new_table_does_not_take_over_a_leftover_index() {
     assert!(error.contains("already exists"), "{error}");
     assert_eq!(one::<i64>(&db, "SELECT count(*) FROM t_v_hnsw_nodes"), 5);
 }
+
+/// Earlier versions put the index of an attached table in `main`.
+#[test]
+fn an_index_left_in_main_can_be_rebuilt_where_it_belongs() {
+    let db = open();
+    db.execute_batch(&format!(
+        "ATTACH ':memory:' AS other;
+         CREATE VIRTUAL TABLE other.t USING vec0({INDEXED});"
+    ))
+    .unwrap();
+    add(&db, "other", 1);
+    add(&db, "other", 2);
+    db.execute_batch(
+        "DROP TABLE IF EXISTS other.t_v_hnsw_meta;
+         DROP TABLE IF EXISTS other.t_v_hnsw_nodes;
+         DROP TABLE IF EXISTS other.t_v_hnsw_edges;",
+    )
+    .unwrap();
+
+    let error = search_in(&db, "other.t", "v", &vector(1), 1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("vec_rebuild_hnsw"), "{error}");
+    db.execute("DELETE FROM other.t WHERE rowid = 2", [])
+        .unwrap();
+    rebuild(&db).unwrap();
+    assert_eq!(rows(&db, "other"), [1]);
+}

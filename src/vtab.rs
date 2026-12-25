@@ -1,17 +1,19 @@
 //! Virtual table implementation for vec0
 
-use crate::distance::DistanceMetric;
+use crate::distance::{self, DistanceMetric};
 use crate::error::{Error, Result};
 use crate::hnsw::statements::HnswStmtCache;
-use crate::hnsw::{self, HnswMetadata};
+use crate::rebuild;
 use crate::shadow;
 use crate::sql_name::{IndexTables, checked, index_name, qualified};
-use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
+use crate::vector::{IndexQuantization, Vector, VectorType};
+use crate::vector_column::{Before, Index, IndexChange, VectorColumn, VectorSource};
+use rusqlite::types::{Null, ToSqlOutput, ValueRef};
 use rusqlite::vtab::{
-    Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection,
-    VTabCursor, sqlite3_vtab, sqlite3_vtab_cursor,
+    Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConfig,
+    VTabConnection, VTabCursor, Values, sqlite3_vtab, sqlite3_vtab_cursor,
 };
-use rusqlite::{Connection, OptionalExtension, ffi};
+use rusqlite::{Connection, OptionalExtension, Statement, ffi};
 use std::marker::PhantomData;
 use std::os::raw::c_int;
 
@@ -216,6 +218,26 @@ unsafe fn check_page_size_for_vectors(
     }
 }
 
+/// Vectors that overflow their page need extra lookups.
+///
+/// # Safety
+/// The db handle must be valid.
+unsafe fn warn_about_page_size(db: *mut ffi::sqlite3, table: &str, column: &VectorColumn) {
+    let dimensions = column.dimensions;
+    // SAFETY: as for this function
+    let sizes = unsafe { check_page_size_for_vectors(db, dimensions, column.vec_type) };
+    if let Some((current, recommended)) = sizes {
+        eprintln!(
+            "WARNING: sqlite-vec-hnsw page_size suboptimal for {table}.{}:\n  \
+             Current page_size={current}, vectors={dimensions}D ({} bytes) will overflow.\n  \
+             Recommend: PRAGMA page_size={recommended} before creating database.\n  \
+             This can improve lookup performance by 2-3x.",
+            column.name,
+            column.vec_type.byte_len(dimensions)
+        );
+    }
+}
+
 /// Column definition for vec0 table
 #[derive(Debug, Clone)]
 struct ColumnDef {
@@ -279,12 +301,6 @@ pub enum IndexType {
     Enn,
 }
 
-/// The index of a vector column: its tables, which only exist when the column has hnsw(), and the statements for them.
-struct ColumnIndex {
-    tables: IndexTables,
-    statements: HnswStmtCache,
-}
-
 /// vec0 virtual table structure
 #[repr(C)]
 pub struct Vec0Tab {
@@ -293,8 +309,9 @@ pub struct Vec0Tab {
     table_name: String,
     columns: Vec<ColumnDef>,
     index_type: IndexType,
-    db: *mut ffi::sqlite3,     // Raw database handle for operations
-    indexes: Vec<ColumnIndex>, // One per vector column
+    db: *mut ffi::sqlite3, // Raw database handle for operations
+    /// The vector columns, in the order of their `vecNN` columns in the _data table
+    vectors: Vec<VectorColumn>,
 }
 
 /// Normalize SQL type specification to standard SQLite types
@@ -370,34 +387,254 @@ fn extract_hnsw_clause(arg: &str) -> (String, Option<String>) {
     (without_hnsw, Some(hnsw_clause))
 }
 
-/// What indexes have always been created with. It is not the 1/ln(M) of `HnswParams`, but close to it for the default M.
-const LEVEL_FACTOR: f64 = 0.28768207245178085;
-
-/// The settings of a new index on a column with this definition.
-fn new_settings(
-    dimensions: usize,
-    vec_type: VectorType,
-    index_quantization: IndexQuantization,
-    declared: &HnswColumnParams,
-) -> HnswMetadata {
-    let mut settings = HnswMetadata::with_index_quantization(
-        dimensions as i32,
+/// The vector column that a column definition is, if it is one.
+fn vector_column(column: &ColumnDef, schema: &str, table: &str) -> Option<VectorColumn> {
+    let ColumnType::Vector {
         vec_type,
-        declared.distance_metric,
+        dimensions,
         index_quantization,
-    );
-    settings.params.level_factor = LEVEL_FACTOR;
-    if let Some(m) = declared.m {
-        settings.params.m = m;
-        settings.params.max_m0 = m * 2;
+        hnsw_params,
+    } = &column.col_type
+    else {
+        return None;
+    };
+    Some(VectorColumn {
+        name: column.name.clone(),
+        vec_type: *vec_type,
+        dimensions: *dimensions,
+        distance_metric: match vec_type {
+            // Bits have no other distance
+            VectorType::Bit => DistanceMetric::Hamming,
+            _ => hnsw_params.distance_metric,
+        },
+        index: hnsw_params.enabled.then(|| Index {
+            tables: IndexTables::new(schema, table, &column.name),
+            statements: HnswStmtCache::default(),
+            quantization: *index_quantization,
+            m: hnsw_params.m,
+            ef_construction: hnsw_params.ef_construction,
+        }),
+    })
+}
+
+/// The values of a row that is written. `None` when an UPDATE does not change the column.
+struct NewRow<'a> {
+    vectors: Vec<Option<Vec<u8>>>,
+    columns: Vec<Option<ToSqlOutput<'a>>>,
+}
+
+impl NewRow<'_> {
+    fn vectors(&self) -> Vec<Option<&[u8]>> {
+        self.vectors.iter().map(|v| v.as_deref()).collect()
     }
-    if let Some(ef_construction) = declared.ef_construction {
-        settings.params.ef_construction = ef_construction;
+}
+
+/// Whether SQLite tells reliably which columns an UPDATE does not change. Before 3.37 it also says so for the argument of
+/// `length()` and `typeof()`, which need the value.
+fn tells_unchanged_columns() -> bool {
+    rusqlite::version_number() >= 3_037_000
+}
+
+/// The error for a rowid that is taken, as an ordinary table gives it. SQLite handles it as the statement asks: `OR IGNORE`
+/// and so on.
+fn conflict(error: Error, table: &str) -> rusqlite::Error {
+    match error {
+        Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+            if code.extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+        {
+            let text = format!("UNIQUE constraint failed: {table}.rowid");
+            rusqlite::Error::SqliteFailure(code, Some(text))
+        }
+        other => other.into(),
     }
-    settings
 }
 
 impl Vec0Tab {
+    /// The connection the table is on. Dropping it does not close that.
+    fn connection(&self) -> rusqlite::Result<Connection> {
+        // SAFETY: self.db is valid for the lifetime of the virtual table
+        unsafe { Connection::from_handle(self.db) }
+    }
+
+    /// The values for a row, checked. `values` are the arguments of the write: two rowids, then the columns.
+    fn new_row<'a>(
+        &self,
+        values: &'a Values<'_>,
+        unchanged: impl Fn(usize) -> bool,
+    ) -> Result<NewRow<'a>> {
+        let mut row = NewRow {
+            vectors: Vec::with_capacity(self.vectors.len()),
+            columns: Vec::new(),
+        };
+        let mut vectors = self.vectors.iter();
+        for ((position, column), value) in
+            self.columns.iter().enumerate().zip(values.iter().skip(2))
+        {
+            let value = (!unchanged(position + 2)).then_some(value);
+            match column.col_type {
+                ColumnType::Vector { .. } => {
+                    if let Some(column) = vectors.next() {
+                        row.vectors
+                            .push(value.map(|v| column.decode(v)).transpose()?);
+                    }
+                }
+                ColumnType::Metadata | ColumnType::Auxiliary => {
+                    row.columns.push(value.map(ToSqlOutput::Borrowed));
+                }
+                ColumnType::PartitionKey => {}
+            }
+        }
+        Ok(row)
+    }
+
+    /// What the vectors of a row do to the indexes, one entry per vector column.
+    fn plan(&self, conn: &Connection, row: &NewRow<'_>) -> Result<Vec<Option<IndexChange>>> {
+        self.vectors
+            .iter()
+            .zip(&row.vectors)
+            .map(|(column, vector)| match vector {
+                Some(vector) => column.plan(conn, vector),
+                None => Ok(None),
+            })
+            .collect()
+    }
+
+    /// Add a new row to the indexes. With `replacing` they may hold an older one with its rowid.
+    ///
+    /// `touched` gets what each index held, also of the one that fails.
+    fn index_new_row(
+        &mut self,
+        conn: &Connection,
+        rowid: i64,
+        changes: Vec<Option<IndexChange>>,
+        replacing: bool,
+        touched: &mut Vec<(usize, Before)>,
+    ) -> Result<()> {
+        for (slot, change) in changes.into_iter().enumerate() {
+            let (Some(mut change), Some(index)) = (change, self.vectors[slot].index.as_mut())
+            else {
+                continue;
+            };
+            if replacing {
+                touched.push((slot, index.before(conn, rowid)?));
+                index.apply(conn, rowid, &mut change)?;
+            } else if let IndexChange::Put { settings, vector } = &mut change {
+                touched.push((slot, Before::without_row(settings)));
+                index.put(conn, rowid, settings, vector)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Undo a failed INSERT inside a transaction. SQLite does not do that by itself for a statement with one row, and the
+    /// program can go on and commit.
+    ///
+    /// `delete` deletes a row of the _data table. It is made before the first write: after an interrupt no statement can be
+    /// prepared, but running one that writes makes SQLite undo the whole transaction, as it does for ordinary tables.
+    fn undo_insert(
+        &self,
+        conn: &Connection,
+        rowid: i64,
+        touched: &[(usize, Before)],
+        delete: &mut Statement<'_>,
+        stored: bool,
+    ) -> Result<()> {
+        // NULL is no row
+        delete.execute([stored.then_some(rowid)])?;
+        for (slot, before) in touched {
+            if let Some(index) = &self.vectors[*slot].index {
+                index.restore(conn, rowid, before)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The vector column at a position of the table, and its position among the vector columns.
+    fn vector_column_at(&self, position: c_int) -> Result<(usize, &VectorColumn)> {
+        let is_vector = |c: &&ColumnDef| matches!(c.col_type, ColumnType::Vector { .. });
+        usize::try_from(position)
+            .ok()
+            .filter(|&position| self.columns.get(position).as_ref().is_some_and(is_vector))
+            .map(|position| self.columns[..position].iter().filter(is_vector).count())
+            .and_then(|slot| Some((slot, self.vectors.get(slot)?)))
+            .ok_or_else(|| {
+                Error::InvalidParameter(format!("No vector column at position {position}"))
+            })
+    }
+
+    /// The vector of a row as JSON. The index may hold another form of it, so this is the stored one.
+    fn vector_text(&self, slot: usize, rowid: i64) -> Result<Option<String>> {
+        let conn = self.connection()?;
+        let bytes = shadow::read_vector(&conn, &self.schema_name, &self.table_name, slot, rowid)?
+            .unwrap_or_default();
+        let column = &self.vectors[slot];
+        if column.stored(rowid, &bytes)?.is_none() {
+            return Ok(None);
+        }
+        let vector = Vector::from_blob(&bytes, column.vec_type, column.dimensions)?;
+        Ok(Some(vector.to_json()?))
+    }
+
+    /// Give the value of a non-vector column to SQLite as it is stored.
+    fn copy_value(&self, slot: usize, rowid: i64, ctx: &mut Context) -> rusqlite::Result<()> {
+        let conn = self.connection()?;
+        let table = qualified(&self.schema_name, &format!("{}_data", self.table_name));
+        let sql = format!("SELECT col{slot:02} FROM {table} WHERE rowid = ?");
+        let found = conn
+            .query_row(&sql, [rowid], |row| {
+                ctx.set_result(&ToSqlOutput::Borrowed(row.get_ref(0)?))
+            })
+            .optional()
+            .map_err(Error::Sqlite)?;
+        match found {
+            Some(()) => Ok(()),
+            None => ctx.set_result(&Null),
+        }
+    }
+
+    /// Nearest rows and their distances, by comparing all.
+    fn exact_search(
+        &self,
+        conn: &Connection,
+        slot: usize,
+        query: &[u8],
+        k: usize,
+    ) -> Result<Vec<(i64, f32)>> {
+        let column = &self.vectors[slot];
+        let query = Vector::from_blob(query, column.vec_type, column.dimensions)?;
+        let mut found = Vec::new();
+        for rowid in shadow::get_all_rowids(conn, &self.schema_name, &self.table_name)? {
+            let bytes =
+                shadow::read_vector(conn, &self.schema_name, &self.table_name, slot, rowid)?
+                    .unwrap_or_default();
+            // A NULL vector is not a result
+            if let Some(vector) = column.stored(rowid, &bytes)? {
+                let distance = distance::distance(&query, &vector, column.distance_metric)?;
+                found.push((rowid, distance));
+            }
+        }
+        found.sort_by(|a, b| a.1.total_cmp(&b.1));
+        found.truncate(k);
+        Ok(found)
+    }
+
+    /// Rebuild an index, for `vec_rebuild_hnsw`.
+    fn rebuild(&mut self, conn: &Connection, request: &rebuild::Request) -> Result<usize> {
+        let slot = self
+            .vectors
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(&request.column))
+            .ok_or_else(|| {
+                Error::InvalidParameter(format!("no vector column '{}'", request.column))
+            })?;
+        let source = VectorSource {
+            schema: &self.schema_name,
+            table: &self.table_name,
+            slot,
+        };
+        self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)
+    }
+
     /// The tables behind this one that are in its database, with those of older versions.
     fn existing_shadow_tables(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
         let mut names: Vec<String> = ["data", "info", "chunks", "rowids", "auxiliary"]
@@ -618,8 +855,8 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             .map(|arg| std::str::from_utf8(arg).unwrap_or(""))
             .collect();
 
-        let (schema_name, table_name, mut columns, index_type) = Self::parse_create_args(&args_str)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let (schema_name, table_name, mut columns, index_type) =
+            Self::parse_create_args(&args_str)?;
 
         // Build CREATE TABLE statement for SQLite
         let mut sql = String::from("CREATE TABLE x(");
@@ -643,9 +880,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
         // Only vector columns have tables named after them
         for column in &mut columns {
             if matches!(column.col_type, ColumnType::Vector { .. }) {
-                column.name = index_name(&column.name)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                    .to_string();
+                column.name = index_name(&column.name)?.to_string();
             }
         }
 
@@ -661,15 +896,11 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             drop(conn); // from_handle creates non-owned connection, safe to drop
         }
 
-        // The statements are prepared on first use, once the tables exist
-        let indexes = columns
+        let vectors = columns
             .iter()
-            .filter(|c| matches!(c.col_type, ColumnType::Vector { .. }))
-            .map(|c| ColumnIndex {
-                tables: IndexTables::new(&schema_name, &table_name, &c.name),
-                statements: HnswStmtCache::default(),
-            })
+            .filter_map(|column| vector_column(column, &schema_name, &table_name))
             .collect();
+        db.config(VTabConfig::ConstraintSupport)?;
 
         Ok((
             sql,
@@ -680,7 +911,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 columns,
                 index_type,
                 db: db_handle,
-                indexes,
+                vectors,
             },
         ))
     }
@@ -707,7 +938,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                         ColumnType::Vector { .. }
                     )
                 {
-                    match_constraint = Some(i);
+                    match_constraint = Some((i, col_idx));
                 }
             }
 
@@ -723,11 +954,12 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
         }
 
         // Determine query plan
-        if let Some(match_idx) = match_constraint
+        if let Some((match_idx, column)) = match_constraint
             && k_constraint.is_some()
         {
             // KNN query with MATCH and k
             info.set_idx_str("3{___}___"); // KNN plan: match + k
+            info.set_idx_num(column); // The column to search
             info.set_estimated_cost(10.0); // Low cost for indexed query
             info.set_estimated_rows(10);
 
@@ -819,59 +1051,11 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             };
 
             let conn = Connection::from_handle(db_handle)?;
-            shadow::create_shadow_tables(&conn, &vtab.schema_name, &vtab.table_name, &config)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            shadow::create_shadow_tables(&conn, &vtab.schema_name, &vtab.table_name, &config)?;
 
-            // Create HNSW shadow tables for vector columns that have hnsw() enabled
-            let mut indexes = vtab.indexes.iter();
-            for col in vtab.columns.iter() {
-                if let ColumnType::Vector {
-                    vec_type,
-                    dimensions,
-                    index_quantization,
-                    hnsw_params,
-                } = &col.col_type
-                    && let Some(index) = indexes.next()
-                {
-                    // Only create HNSW tables if hnsw() was specified
-                    if hnsw_params.enabled {
-                        // Check page_size and warn if suboptimal for vector storage
-                        // Vectors that overflow require extra B-tree traversal per lookup
-                        if let Some((current, recommended)) =
-                            check_page_size_for_vectors(db_handle, *dimensions, *vec_type)
-                        {
-                            let vec_bytes = match vec_type {
-                                VectorType::Float32 => dimensions * 4,
-                                VectorType::Int8 => *dimensions,
-                                VectorType::Bit => dimensions.div_ceil(8),
-                            };
-                            eprintln!(
-                                "WARNING: sqlite-vec-hnsw page_size suboptimal for {}.{}:\n  \
-                                 Current page_size={}, vectors={}D ({} bytes) will overflow.\n  \
-                                 Recommend: PRAGMA page_size={} before creating database.\n  \
-                                 This can improve lookup performance by 2-3x.",
-                                vtab.table_name,
-                                col.name,
-                                current,
-                                dimensions,
-                                vec_bytes,
-                                recommended
-                            );
-                        }
-
-                        shadow::create_index_tables(&conn, &index.tables)
-                            .and_then(|()| {
-                                new_settings(
-                                    *dimensions,
-                                    *vec_type,
-                                    *index_quantization,
-                                    hnsw_params,
-                                )
-                                .save_to_db(&conn, &index.tables)
-                            })
-                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-                    }
-                }
+            for column in vtab.vectors.iter().filter(|column| column.index.is_some()) {
+                warn_about_page_size(db_handle, &vtab.table_name, column);
+                column.create_index(&conn)?;
             }
         }
 
@@ -951,514 +1135,100 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
 }
 
 impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
-    fn delete(&mut self, arg: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<()> {
-        // arg is the rowid to delete
-        let rowid = match arg {
-            rusqlite::types::ValueRef::Integer(i) => i,
-            _ => {
-                return Err(rusqlite::Error::UserFunctionError(Box::new(
-                    Error::InvalidParameter("DELETE requires integer rowid".to_string()),
-                )));
-            }
+    fn delete(&mut self, arg: ValueRef<'_>) -> rusqlite::Result<()> {
+        let ValueRef::Integer(rowid) = arg else {
+            return Err(
+                Error::InvalidParameter("DELETE requires integer rowid".to_string()).into(),
+            );
         };
-
-        // SAFETY: db is a valid sqlite3 handle from SQLite
-        let conn = unsafe { Connection::from_handle(self.db)? };
-
-        // Delete from HNSW index for each vector column with HNSW enabled
-        let mut indexes = self.indexes.iter();
-        for col in &self.columns {
-            if let ColumnType::Vector { hnsw_params, .. } = &col.col_type
-                && let Some(index) = indexes.next()
-                && hnsw_params.enabled
-            {
-                let tables = &index.tables;
-
-                // Delete node (ignore errors if table doesn't exist)
-                let _ = conn.execute(
-                    &format!("DELETE FROM {} WHERE rowid = ?", tables.nodes),
-                    [rowid],
-                );
-
-                // Delete edges (ignore errors if table doesn't exist)
-                let _ = conn.execute(
-                    &format!(
-                        "DELETE FROM {} WHERE from_rowid = ? OR to_rowid = ?",
-                        tables.edges
-                    ),
-                    rusqlite::params![rowid, rowid],
-                );
-
-                // Update metadata if it exists
-                if let Ok(Some(mut meta)) = HnswMetadata::load_unchecked(&conn, tables) {
-                    meta.num_nodes = meta.num_nodes.saturating_sub(1);
-                    meta.hnsw_version = meta.hnsw_version.wrapping_add(1);
-
-                    // If we deleted the entry point, need to find a new one
-                    if meta.entry_point_rowid == rowid {
-                        let new_entry: Option<(i64, i32)> = conn
-                            .query_row(
-                                &format!(
-                                    "SELECT rowid, level FROM {} ORDER BY level DESC LIMIT 1",
-                                    tables.nodes
-                                ),
-                                [],
-                                |row| Ok((row.get(0)?, row.get(1)?)),
-                            )
-                            .optional()
-                            .unwrap_or(None);
-
-                        if let Some((new_rowid, new_level)) = new_entry {
-                            meta.entry_point_rowid = new_rowid;
-                            meta.entry_point_level = new_level;
-                        } else {
-                            // No nodes left
-                            meta.entry_point_rowid = -1;
-                            meta.entry_point_level = -1;
-                        }
-                    }
-
-                    let _ = meta.save_to_db(&conn, tables);
-                }
-            }
+        let conn = self.connection()?;
+        for index in self.vectors.iter_mut().filter_map(|c| c.index.as_mut()) {
+            index.apply(&conn, rowid, &mut IndexChange::Remove)?;
         }
-
-        // Delete from unified _data table (single delete for all columns)
-        shadow::delete_row(&conn, &self.schema_name, &self.table_name, rowid)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-        // Release connection without closing the database
-        drop(conn);
-
+        shadow::delete_row(&conn, &self.schema_name, &self.table_name, rowid)?;
         Ok(())
     }
 
     fn insert(&mut self, args: &Inserts<'_>) -> rusqlite::Result<i64> {
-        // args[0]: NULL for auto-rowid
-        // args[1]: new rowid (or NULL for auto)
-        // args[2..]: column values
+        let conn = self.connection()?;
+        if let Some(request) = rebuild::take_request() {
+            rebuild::done(self.rebuild(&conn, &request)?);
+            // SQLite makes this the last inserted rowid
+            return Ok(conn.last_insert_rowid());
+        }
 
-        // SAFETY: self.db is valid for the lifetime of the virtual table
-        let conn = unsafe {
-            Connection::from_handle(self.db)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e))))?
+        let row = self.new_row(args, |_| false)?;
+        let changes = self.plan(&conn, &row)?;
+        let vectors: Vec<&[u8]> = row.vectors().into_iter().flatten().collect();
+        let columns: Vec<_> = row.columns.iter().flatten().collect();
+        let (schema, table) = (self.schema_name.clone(), self.table_name.clone());
+        let given: Option<i64> = args.get(1)?;
+        let rowid = match given {
+            Some(rowid) => rowid,
+            None => shadow::next_rowid(&conn, &schema, &table)?,
         };
 
-        // Determine rowid from unified _data table
-        let rowid = if args.len() > 1 {
-            match args.get::<Option<i64>>(1)? {
-                Some(r) => r,
-                None => {
-                    // Auto-generate rowid from _data table
-                    shadow::next_rowid(&conn, &self.schema_name, &self.table_name)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                }
-            }
-        } else {
-            1
+        // SAFETY: called for a write to this table, as it must be
+        let mode = unsafe { ffi::sqlite3_vtab_on_conflict(self.db) };
+        let replacing = given.is_some() && mode == ffi::SQLITE_REPLACE;
+        // Outside a transaction, this statement is all there is to undo, and SQLite does it
+        let delete = match conn.is_autocommit() {
+            true => None,
+            false => Some(shadow::prepare_delete(&conn, &schema, &table)?),
         };
-
-        // Collect all vector data for unified INSERT
-        let mut vectors: Vec<Vec<u8>> = Vec::new();
-        let mut hnsw_insert_info: Vec<(usize, Vec<u8>, String)> = Vec::new(); // (vec_col_idx, vector_data, col_name)
-
-        let mut vec_col_idx = 0;
-        for (col_idx, col) in self.columns.iter().enumerate() {
-            if let ColumnType::Vector {
-                vec_type,
-                dimensions,
-                index_quantization: _,
-                hnsw_params,
-            } = &col.col_type
-            {
-                let value_idx = col_idx + 2; // Skip NULL and rowid args
-
-                // Get the vector data as raw bytes - try blob first, then JSON text
-                let vector_data: Option<Vec<u8>> = if value_idx >= args.len() {
-                    None
-                } else {
-                    match args.get::<Option<Vec<u8>>>(value_idx) {
-                        Ok(Some(data)) => Some(data),
-                        Ok(None) => None,
-                        Err(_) => {
-                            // Not a blob, try as JSON text string
-                            match args.get::<Option<String>>(value_idx)? {
-                                Some(json_str) => {
-                                    let vector =
-                                        Vector::from_json(&json_str, *vec_type).map_err(|e| {
-                                            rusqlite::Error::UserFunctionError(Box::new(e))
-                                        })?;
-                                    Some(vector.as_bytes().to_vec())
-                                }
-                                None => None,
-                            }
-                        }
-                    }
-                };
-
-                if let Some(data) = vector_data {
-                    // Validate the byte size matches expected dimensions
-                    let expected_bytes = vec_type.byte_len(*dimensions);
-
-                    if data.len() != expected_bytes {
-                        drop(conn);
-                        let error_msg = if data.is_empty() {
-                            "zero-length vectors are not supported".to_string()
-                        } else {
-                            let actual_dims = match vec_type {
-                                VectorType::Float32 => data.len() / 4,
-                                VectorType::Int8 => data.len(),
-                                VectorType::Bit => data.len() * 8,
-                            };
-                            format!(
-                                "Dimension mismatch for vector column: expected {} dimensions, got {}",
-                                dimensions, actual_dims
-                            )
-                        };
-                        return Err(rusqlite::Error::UserFunctionError(Box::new(
-                            Error::InvalidParameter(error_msg),
-                        )));
-                    }
-
-                    // Queue for HNSW insert if enabled
-                    if hnsw_params.enabled {
-                        hnsw_insert_info.push((vec_col_idx, data.clone(), col.name.clone()));
-                    }
-                    vectors.push(data);
-                } else {
-                    vectors.push(Vec::new()); // NULL vector stored as empty blob
-                }
-
-                vec_col_idx += 1;
-            }
+        if !replacing {
+            shadow::insert_row(&conn, &schema, &table, rowid, &vectors, &columns)
+                .map_err(|error| conflict(error, &table))?;
         }
-
-        // Collect all non-vector column values
-        let mut data_columns: Vec<rusqlite::types::Value> = Vec::new();
-        for (col_idx, col) in self.columns.iter().enumerate() {
-            if matches!(col.col_type, ColumnType::Metadata | ColumnType::Auxiliary) {
-                let value_idx = col_idx + 2; // Skip NULL and rowid args
-                if value_idx < args.len() {
-                    // Preserve original type
-                    if let Ok(Some(i)) = args.get::<Option<i64>>(value_idx) {
-                        data_columns.push(i.into());
-                    } else if let Ok(Some(f)) = args.get::<Option<f64>>(value_idx) {
-                        data_columns.push(f.into());
-                    } else if let Ok(Some(s)) = args.get::<Option<String>>(value_idx) {
-                        data_columns.push(s.into());
-                    } else if let Ok(Some(b)) = args.get::<Option<Vec<u8>>>(value_idx) {
-                        data_columns.push(b.into());
-                    } else {
-                        data_columns.push(rusqlite::types::Value::Null);
-                    }
-                } else {
-                    data_columns.push(rusqlite::types::Value::Null);
-                }
-            }
+        let mut touched = Vec::new();
+        let mut result = self.index_new_row(&conn, rowid, changes, replacing, &mut touched);
+        if replacing {
+            result = result.and_then(|()| {
+                shadow::replace_row(&conn, &schema, &table, rowid, &vectors, &columns)
+            });
         }
-
-        // Single INSERT into unified _data table (vectors + non-vector columns)
-        let vector_refs: Vec<&[u8]> = vectors.iter().map(|v| v.as_slice()).collect();
-        shadow::insert_row(
-            &conn,
-            &self.schema_name,
-            &self.table_name,
-            rowid,
-            &vector_refs,
-            &data_columns,
-        )
-        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-        // Insert into HNSW index for enabled columns
-        for (vec_col_idx, vector_data, col_name) in hnsw_insert_info {
-            // Find the column to get its settings
-            let col = self.columns.iter().find(|c| c.name == col_name);
-            if let Some(col) = col
-                && let ColumnType::Vector {
-                    vec_type,
-                    dimensions,
-                    index_quantization,
-                    hnsw_params,
-                } = &col.col_type
-            {
-                // Load or initialize HNSW metadata
-                let mut metadata =
-                    HnswMetadata::load_from_db(&conn, &self.indexes[vec_col_idx].tables)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                        .unwrap_or_else(|| {
-                            HnswMetadata::with_index_quantization(
-                                *dimensions as i32,
-                                *vec_type,
-                                hnsw_params.distance_metric,
-                                *index_quantization,
-                            )
-                        });
-
-                let index = &mut self.indexes[vec_col_idx];
-                // SAFETY: always this connection and these tables
-                unsafe { index.statements.prepare(&conn, &index.tables) }
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                // Insert into HNSW graph
-                hnsw::insert::insert_hnsw(
-                    &conn,
-                    &mut metadata,
-                    &index.tables,
-                    rowid,
-                    &vector_data,
-                    Some(&index.statements),
-                )
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-            }
+        let Err(error) = result else {
+            return Ok(rowid);
+        };
+        let Some(mut delete) = delete else {
+            return Err(error.into());
+        };
+        match self.undo_insert(&conn, rowid, &touched, &mut delete, !replacing) {
+            // Without a transaction there is nothing left to undo
+            Err(undo) if !conn.is_autocommit() => Err(Error::InvalidState(format!(
+                "{error}; and the row could not be taken back: {undo}"
+            ))
+            .into()),
+            _ => Err(error.into()),
         }
-
-        drop(conn);
-        Ok(rowid)
     }
 
     fn update(&mut self, args: &Updates<'_>) -> rusqlite::Result<()> {
-        // args[0]: old rowid
-        // args[1]: new rowid (we don't support rowid changes)
-        // args[2..]: new column values
-
-        if args.len() < 2 {
-            return Err(rusqlite::Error::UserFunctionError(Box::new(
-                Error::InvalidParameter("UPDATE requires at least 2 arguments".to_string()),
-            )));
+        let rowid = args.get::<i64>(0)?;
+        if rowid != args.get::<i64>(1)? {
+            return Err(Error::NotImplemented(
+                "Changing rowid in UPDATE is not supported".to_string(),
+            )
+            .into());
         }
-
-        // Get old and new rowids
-        let old_rowid = args.get::<i64>(0)?;
-        let new_rowid = args.get::<i64>(1)?;
-
-        // Check if rowid is being changed (not supported)
-        if old_rowid != new_rowid {
-            return Err(rusqlite::Error::UserFunctionError(Box::new(
-                Error::NotImplemented("Changing rowid in UPDATE is not supported".to_string()),
-            )));
-        }
-
-        // SAFETY: self.db is valid for the lifetime of the virtual table
-        let conn = unsafe {
-            Connection::from_handle(self.db)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e))))?
-        };
-
-        // Collect all vector updates for unified UPDATE
-        let mut vector_updates: Vec<Option<&[u8]>> = Vec::new();
-        let mut hnsw_update_info: Vec<(usize, Vec<u8>, String)> = Vec::new();
-
-        let mut vec_col_idx = 0;
-        for (col_idx, col) in self.columns.iter().enumerate() {
-            if let ColumnType::Vector {
-                vec_type,
-                dimensions,
-                index_quantization: _,
-                hnsw_params,
-            } = &col.col_type
-            {
-                let value_idx = col_idx + 2; // Skip old_rowid and new_rowid args
-
-                // Get the new vector data - try blob first, then JSON text
-                let vector_data: Option<Vec<u8>> = if value_idx >= args.len() {
-                    None
-                } else {
-                    match args.get::<Option<Vec<u8>>>(value_idx) {
-                        Ok(Some(data)) => Some(data),
-                        Ok(None) => None,
-                        Err(_) => {
-                            // Not a blob, try as JSON text string
-                            match args.get::<Option<String>>(value_idx)? {
-                                Some(json_str) => {
-                                    let vector =
-                                        Vector::from_json(&json_str, *vec_type).map_err(|e| {
-                                            rusqlite::Error::UserFunctionError(Box::new(e))
-                                        })?;
-                                    Some(vector.as_bytes().to_vec())
-                                }
-                                None => None,
-                            }
-                        }
-                    }
-                };
-
-                if let Some(ref data) = vector_data {
-                    // Validate byte size
-                    let expected_bytes = vec_type.byte_len(*dimensions);
-
-                    if data.len() != expected_bytes {
-                        drop(conn);
-                        let error_msg = if data.is_empty() {
-                            "zero-length vectors are not supported".to_string()
-                        } else {
-                            let actual_dims = match vec_type {
-                                VectorType::Float32 => data.len() / 4,
-                                VectorType::Int8 => data.len(),
-                                VectorType::Bit => data.len() * 8,
-                            };
-                            format!(
-                                "Dimension mismatch for vector column: expected {} dimensions, got {}",
-                                dimensions, actual_dims
-                            )
-                        };
-                        return Err(rusqlite::Error::UserFunctionError(Box::new(
-                            Error::InvalidParameter(error_msg),
-                        )));
-                    }
-
-                    // Queue for HNSW update if enabled
-                    if hnsw_params.enabled {
-                        hnsw_update_info.push((vec_col_idx, data.clone(), col.name.clone()));
-                    }
-                }
-
-                // Store a temporary None - we'll handle vectors after building the list
-                vector_updates.push(None);
-                vec_col_idx += 1;
-            }
-        }
-
-        // Rebuild vector_updates with actual data references from hnsw_update_info
-        // and collect all vector data for UPDATE
-        let mut vector_data_storage: Vec<Vec<u8>> = Vec::new();
-        for (col_idx, col) in self.columns.iter().enumerate() {
-            if let ColumnType::Vector { vec_type, .. } = &col.col_type {
-                let value_idx = col_idx + 2;
-                let vector_data: Option<Vec<u8>> = if value_idx >= args.len() {
-                    None
-                } else {
-                    match args.get::<Option<Vec<u8>>>(value_idx) {
-                        Ok(Some(data)) => Some(data),
-                        Ok(None) => None,
-                        Err(_) => match args.get::<Option<String>>(value_idx).ok().flatten() {
-                            Some(json_str) => Vector::from_json(&json_str, *vec_type)
-                                .ok()
-                                .map(|v| v.as_bytes().to_vec()),
-                            None => None,
-                        },
-                    }
-                };
-                vector_data_storage.push(vector_data.unwrap_or_default());
-            }
-        }
-
-        // Collect all non-vector column updates
-        let mut column_updates: Vec<Option<rusqlite::types::Value>> = Vec::new();
-        for (col_idx, col) in self.columns.iter().enumerate() {
-            if matches!(col.col_type, ColumnType::Metadata | ColumnType::Auxiliary) {
-                let value_idx = col_idx + 2;
-                if value_idx < args.len() {
-                    // Preserve original type
-                    if let Ok(Some(i)) = args.get::<Option<i64>>(value_idx) {
-                        column_updates.push(Some(i.into()));
-                    } else if let Ok(Some(f)) = args.get::<Option<f64>>(value_idx) {
-                        column_updates.push(Some(f.into()));
-                    } else if let Ok(Some(s)) = args.get::<Option<String>>(value_idx) {
-                        column_updates.push(Some(s.into()));
-                    } else if let Ok(Some(b)) = args.get::<Option<Vec<u8>>>(value_idx) {
-                        column_updates.push(Some(b.into()));
-                    } else {
-                        column_updates.push(Some(rusqlite::types::Value::Null));
-                    }
-                } else {
-                    column_updates.push(None); // Don't update this column
-                }
-            }
-        }
-
-        // Single UPDATE to unified _data table
-        let vector_update_refs: Vec<Option<&[u8]>> = vector_data_storage
-            .iter()
-            .map(|v| {
-                if v.is_empty() {
-                    None
-                } else {
-                    Some(v.as_slice())
-                }
-            })
-            .collect();
+        let conn = self.connection()?;
+        let reliable = tells_unchanged_columns();
+        let row = self.new_row(args, |argument| reliable && args.no_change(argument))?;
+        let changes = self.plan(&conn, &row)?;
+        let (vectors, columns) = (row.vectors(), &row.columns);
         shadow::update_row(
             &conn,
             &self.schema_name,
             &self.table_name,
-            old_rowid,
-            &vector_update_refs,
-            &column_updates,
-        )
-        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-        // Update HNSW index for each vector that changed
-        for (vec_col_idx, vector_data, col_name) in hnsw_update_info {
-            let col = self.columns.iter().find(|c| c.name == col_name);
-            if let Some(col) = col
-                && let ColumnType::Vector {
-                    vec_type,
-                    dimensions,
-                    index_quantization,
-                    hnsw_params,
-                } = &col.col_type
-            {
-                let tables = &self.indexes[vec_col_idx].tables;
-
-                // Get old level before deletion
-                let old_level: Option<i32> = conn
-                    .query_row(
-                        &format!("SELECT level FROM {} WHERE rowid = ?", tables.nodes),
-                        [old_rowid],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-
-                // Delete old node and edges
-                let _ = conn.execute(
-                    &format!("DELETE FROM {} WHERE rowid = ?", tables.nodes),
-                    [old_rowid],
-                );
-                let _ = conn.execute(
-                    &format!(
-                        "DELETE FROM {} WHERE from_rowid = ? OR to_rowid = ?",
-                        tables.edges
-                    ),
-                    rusqlite::params![old_rowid, old_rowid],
-                );
-
-                // Insert new node into HNSW
-                let mut metadata =
-                    HnswMetadata::load_from_db(&conn, &self.indexes[vec_col_idx].tables)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                        .unwrap_or_else(|| {
-                            HnswMetadata::with_index_quantization(
-                                *dimensions as i32,
-                                *vec_type,
-                                hnsw_params.distance_metric,
-                                *index_quantization,
-                            )
-                        });
-
-                // Decrement node count since we're replacing
-                if old_level.is_some() {
-                    metadata.num_nodes = metadata.num_nodes.saturating_sub(1);
-                }
-
-                let index = &mut self.indexes[vec_col_idx];
-                // SAFETY: always this connection and these tables
-                unsafe { index.statements.prepare(&conn, &index.tables) }
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                // Re-insert with new vector
-                hnsw::insert::insert_hnsw(
-                    &conn,
-                    &mut metadata,
-                    &index.tables,
-                    old_rowid,
-                    &vector_data,
-                    Some(&index.statements),
-                )
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            rowid,
+            &vectors,
+            columns,
+        )?;
+        for (column, change) in self.vectors.iter_mut().zip(changes) {
+            if let (Some(index), Some(mut change)) = (column.index.as_mut(), change) {
+                index.apply(&conn, rowid, &mut change)?;
             }
         }
-
-        drop(conn);
         Ok(())
     }
 }
@@ -1526,7 +1296,7 @@ impl<'vtab> Vec0TabCursor<'vtab> {
 unsafe impl VTabCursor for Vec0TabCursor<'_> {
     fn filter(
         &mut self,
-        _idx_num: c_int,
+        idx_num: c_int,
         idx_str: Option<&str>,
         args: &Filters<'_>,
     ) -> rusqlite::Result<()> {
@@ -1534,142 +1304,25 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
 
         // Parse idxStr to determine query plan
         let idx_str = idx_str.unwrap_or("1");
-        let (plan, _blocks) =
-            parse_idxstr(idx_str).map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let (plan, _blocks) = parse_idxstr(idx_str)?;
 
         match plan {
             QueryPlan::Knn => {
-                // KNN query - extract query vector and k from args
-                // Find the vector column first (needed to determine vec_type for JSON parsing)
-                let (col_idx, col) = vtab
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| matches!(c.col_type, ColumnType::Vector { .. }))
-                    .ok_or_else(|| {
-                        rusqlite::Error::UserFunctionError(Box::new(Error::InvalidParameter(
-                            "No vector column found for KNN query".to_string(),
-                        )))
-                    })?;
-
-                // Get the vector type from the column
-                let vec_type = match &col.col_type {
-                    ColumnType::Vector { vec_type, .. } => *vec_type,
-                    _ => unreachable!(), // We already filtered for Vector columns
-                };
-
-                // Get query vector - try blob first, then JSON text string
-                let query_vector: Vec<u8> = match args.get::<Option<Vec<u8>>>(0) {
-                    Ok(Some(data)) => data,
-                    Ok(None) => {
-                        return Err(rusqlite::Error::UserFunctionError(Box::new(
-                            Error::InvalidParameter("Query vector cannot be NULL".to_string()),
-                        )));
-                    }
-                    Err(_) => {
-                        // Not a blob, try as JSON text string
-                        match args.get::<Option<String>>(0)? {
-                            Some(json_str) => {
-                                let vector = Vector::from_json(&json_str, vec_type)
-                                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-                                vector.as_bytes().to_vec()
-                            }
-                            None => {
-                                return Err(rusqlite::Error::UserFunctionError(Box::new(
-                                    Error::InvalidParameter(
-                                        "Query vector cannot be NULL".to_string(),
-                                    ),
-                                )));
-                            }
-                        }
-                    }
-                };
-
+                let (slot, column) = vtab.vector_column_at(idx_num)?;
+                let query = args.iter().next().unwrap_or(ValueRef::Null);
+                if query == ValueRef::Null {
+                    return Err(
+                        Error::InvalidParameter("Query vector cannot be NULL".to_string()).into(),
+                    );
+                }
+                let query = column.decode(query)?;
                 let k: i64 = args.get(1)?;
-
-                // Check if HNSW is enabled for this column and get distance metric
-                let ColumnType::Vector {
-                    dimensions,
-                    hnsw_params,
-                    ..
-                } = &col.col_type
-                else {
-                    unreachable!() // We already filtered for Vector columns
-                };
-                let hnsw_enabled = hnsw_params.enabled;
-                // Bits have no other distance
-                let distance_metric = match vec_type {
-                    VectorType::Bit => DistanceMetric::Hamming,
-                    _ => hnsw_params.distance_metric,
+                let conn = vtab.connection()?;
+                let results = match &column.index {
+                    Some(index) => column.search(&conn, index, &query, k as usize)?,
+                    None => vtab.exact_search(&conn, slot, &query, k as usize)?,
                 };
 
-                // Compute vec_col_idx: the index among vector columns only (0 for first vector column)
-                let vec_col_idx = vtab
-                    .columns
-                    .iter()
-                    .take(col_idx)
-                    .filter(|c| matches!(c.col_type, ColumnType::Vector { .. }))
-                    .count();
-
-                // Execute search: HNSW if enabled, otherwise brute-force ENN
-                // SAFETY: vtab.db is valid for the lifetime of the virtual table
-                let results = unsafe {
-                    let conn = Connection::from_handle(vtab.db).map_err(|e| {
-                        rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e)))
-                    })?;
-
-                    let result = if hnsw_enabled {
-                        // HNSW mode: use approximate search with cached statements
-                        let tables = &vtab.indexes[vec_col_idx].tables;
-                        let metadata = HnswMetadata::load_from_db(&conn, tables)
-                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                        if let Some(meta) = metadata {
-                            let mut statements = HnswStmtCache::default();
-                            statements
-                                .prepare_search(&conn, tables)
-                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-                            hnsw::search::search_hnsw(
-                                &conn,
-                                &meta,
-                                tables,
-                                &query_vector,
-                                k as usize,
-                                None,
-                                Some(&statements),
-                            )
-                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                        } else {
-                            // HNSW index is missing or corrupted
-                            drop(conn);
-                            return Err(rusqlite::Error::UserFunctionError(Box::new(
-                                Error::InvalidState(format!(
-                                    "HNSW index not available for column '{}'. \
-                                     Check index integrity or rebuild with vec_rebuild_hnsw()",
-                                    col.name
-                                )),
-                            )));
-                        }
-                    } else {
-                        // ENN mode: exact nearest neighbor via brute force
-                        brute_force_search(
-                            &conn,
-                            &vtab.schema_name,
-                            &vtab.table_name,
-                            vec_col_idx,
-                            &Vector::from_blob(&query_vector, vec_type, *dimensions)
-                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?,
-                            k as usize,
-                            distance_metric,
-                        )
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
-                    };
-
-                    drop(conn);
-                    result
-                };
-
-                // Store results in cursor
                 self.rowids = results.iter().map(|(rowid, _)| *rowid).collect();
                 self.distances = results.iter().map(|(_, dist)| *dist).collect();
                 self.current_index = 0;
@@ -1677,18 +1330,8 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
             _ => {
                 // Full scan or other query types
                 // Get all rowids from shadow tables
-                // SAFETY: vtab.db is valid for the lifetime of the virtual table
-                let rowids = unsafe {
-                    let conn = Connection::from_handle(vtab.db).map_err(|e| {
-                        rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e)))
-                    })?;
-
-                    let result = shadow::get_all_rowids(&conn, &vtab.schema_name, &vtab.table_name)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                    drop(conn);
-                    result
-                };
+                let conn = vtab.connection()?;
+                let rowids = shadow::get_all_rowids(&conn, &vtab.schema_name, &vtab.table_name)?;
 
                 self.rowids = rowids;
                 self.distances.clear();
@@ -1710,146 +1353,39 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
 
     fn column(&self, ctx: &mut Context, col: c_int) -> rusqlite::Result<()> {
         let vtab = self.vtab();
-        let col_idx = col as usize;
-
-        // Get current rowid
-        let rowid = match self.current_rowid() {
-            Some(r) => r,
-            None => {
-                ctx.set_result(&rusqlite::types::Null)?;
-                return Ok(());
-            }
+        let position = col as usize;
+        let Some(rowid) = self.current_rowid() else {
+            return ctx.set_result(&Null);
         };
-
-        // Check if this is the distance column (typically last column)
-        // Distance column is a hidden column that comes after all user columns
-        if col_idx == vtab.columns.len() {
-            // Return distance if we have it (from KNN query)
-            if let Some(dist) = self.current_distance() {
-                ctx.set_result(&dist)?;
-                return Ok(());
-            }
+        // The hidden distance column comes after those of the user, and has a value in a KNN query
+        if position == vtab.columns.len() {
+            return ctx.set_result(&self.current_distance());
         }
-
-        // Check if this is a vector column
-        if col_idx < vtab.columns.len()
-            && let ColumnType::Vector {
-                vec_type,
-                dimensions,
-                index_quantization,
-                hnsw_params,
-            } = &vtab.columns[col_idx].col_type
-        {
-            // Compute vec_col_idx: the index among vector columns only (0 for first vector column)
-            let vec_col_idx = vtab
-                .columns
-                .iter()
-                .take(col_idx)
-                .filter(|c| matches!(c.col_type, ColumnType::Vector { .. }))
-                .count();
-
-            // Always read original vectors from unified _data table
-            // (HNSW nodes may contain normalized/quantized vectors, so _data is single source of truth)
-            // SAFETY: vtab.db is valid for the lifetime of the virtual table
-            let vector_data = unsafe {
-                let conn = Connection::from_handle(vtab.db)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e))))?;
-
-                // Read from unified _data table - single source of truth for user data
-                let result = shadow::read_vector(
-                    &conn,
-                    &vtab.schema_name,
-                    &vtab.table_name,
-                    vec_col_idx,
-                    rowid,
-                )
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-                drop(conn);
-                result
-            };
-            // Suppress unused variable warnings for HNSW params (kept for future optimizations)
-            let _ = (hnsw_params, index_quantization);
-
-            match vector_data {
-                // A NULL vector is stored as an empty blob
-                Some(data) if !data.is_empty() => {
-                    // Convert binary blob to Vector and then to JSON for human-readable output
-                    let vector = Vector::from_blob(&data, *vec_type, *dimensions)
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-                    let json = vector
-                        .to_json()
-                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-                    ctx.set_result(&json)?
-                }
-                _ => ctx.set_result(&rusqlite::types::Null)?,
-            }
+        let Some(column) = vtab.columns.get(position) else {
+            return ctx.set_result(&Null);
+        };
+        // An UPDATE that does not set the column reads it; without a result, `update` is told so
+        if tells_unchanged_columns() && ctx.no_change() {
             return Ok(());
         }
-
-        // Check if this is a non-vector column (Metadata or Auxiliary)
-        // Read from unified _data table for efficiency
-        if col_idx < vtab.columns.len()
-            && matches!(
-                vtab.columns[col_idx].col_type,
-                ColumnType::Metadata | ColumnType::Auxiliary
-            )
-        {
-            // Compute data_col_idx: the index among all non-vector columns
-            let data_col_idx = vtab
-                .columns
-                .iter()
-                .take(col_idx)
-                .filter(|c| matches!(c.col_type, ColumnType::Metadata | ColumnType::Auxiliary))
-                .count();
-
-            // Read from unified _data shadow table
-            // SAFETY: vtab.db is valid for the lifetime of the virtual table
-            unsafe {
-                let conn = Connection::from_handle(vtab.db)
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e))))?;
-
-                let data_table = format!("{}_data", vtab.table_name);
-                let query = format!(
-                    "SELECT col{:02} FROM \"{}\".\"{}\" WHERE rowid = ?",
-                    data_col_idx, vtab.schema_name, data_table
-                );
-
-                // Try to get the value preserving its original type
-                let result = conn
-                    .query_row(&query, [rowid], |row| {
-                        // Get the raw value and set result based on type
-                        let value_ref = row.get_ref(0)?;
-                        match value_ref {
-                            rusqlite::types::ValueRef::Null => {
-                                ctx.set_result(&rusqlite::types::Null)
-                            }
-                            rusqlite::types::ValueRef::Integer(i) => ctx.set_result(&i),
-                            rusqlite::types::ValueRef::Real(f) => ctx.set_result(&f),
-                            rusqlite::types::ValueRef::Text(t) => {
-                                let s = std::str::from_utf8(t).unwrap_or("");
-                                ctx.set_result(&s)
-                            }
-                            rusqlite::types::ValueRef::Blob(b) => ctx.set_result(&b),
-                        }
-                    })
-                    .optional()
-                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(Error::Sqlite(e))))?;
-
-                // If no row found, return NULL
-                if result.is_none() {
-                    ctx.set_result(&rusqlite::types::Null)?;
-                }
-
-                drop(conn);
-            };
-
-            return Ok(());
+        // Position among the columns of its kind
+        let is_vector = |c: &ColumnDef| matches!(c.col_type, ColumnType::Vector { .. });
+        let before = &vtab.columns[..position];
+        match column.col_type {
+            ColumnType::Vector { .. } => {
+                let slot = before.iter().filter(|c| is_vector(c)).count();
+                ctx.set_result(&vtab.vector_text(slot, rowid)?)
+            }
+            ColumnType::Metadata | ColumnType::Auxiliary => {
+                let slot = before
+                    .iter()
+                    .filter(|c| !is_vector(c) && !matches!(c.col_type, ColumnType::PartitionKey))
+                    .count();
+                vtab.copy_value(slot, rowid, ctx)
+            }
+            // Not stored
+            ColumnType::PartitionKey => ctx.set_result(&Null),
         }
-
-        // For partition key columns, return NULL for now
-        ctx.set_result(&rusqlite::types::Null)?;
-        Ok(())
     }
 
     fn rowid(&self) -> rusqlite::Result<i64> {
@@ -1937,42 +1473,6 @@ impl IdxStrKind {
             ))),
         }
     }
-}
-
-/// Brute force k-NN search (exact nearest neighbor)
-/// Used when index_type=enn for guaranteed exact results
-fn brute_force_search(
-    conn: &Connection,
-    schema: &str,
-    table_name: &str,
-    column_idx: usize,
-    query: &Vector,
-    k: usize,
-    distance_metric: DistanceMetric,
-) -> Result<Vec<(i64, f32)>> {
-    use crate::distance;
-
-    // Get all rowids from unified _data table
-    let rowids = shadow::get_all_rowids(conn, schema, table_name)?;
-
-    // Calculate distances for all vectors
-    let mut distances = Vec::with_capacity(rowids.len());
-    for rowid in rowids {
-        // Read vector from unified _data table; a NULL vector is an empty blob, and is not a result
-        let bytes = match shadow::read_vector(conn, schema, table_name, column_idx, rowid)? {
-            Some(bytes) if !bytes.is_empty() => bytes,
-            _ => continue,
-        };
-        let vector = VectorRef::from_blob(&bytes, query.vec_type(), query.dimensions())?;
-        let dist = distance::distance(query, &vector, distance_metric)?;
-        distances.push((rowid, dist));
-    }
-
-    // Sort by distance and take top k
-    distances.sort_by(|a, b| a.1.total_cmp(&b.1));
-    distances.truncate(k);
-
-    Ok(distances)
 }
 
 /// Parse idxStr into components
