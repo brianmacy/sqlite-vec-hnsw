@@ -15,6 +15,9 @@ pub enum VectorType {
     Bit,
 }
 
+/// What 1.0 becomes in an index with `index_quantization=int8`.
+pub(crate) const INDEX_INT8_SCALE: f32 = 127.0;
+
 impl VectorType {
     /// Get the size in bytes for this type (per element)
     pub fn bytes_per_element(&self) -> usize {
@@ -475,7 +478,12 @@ impl Vector {
         match self.vec_type {
             VectorType::Float32 => {
                 let vals = self.as_f32()?;
-                let magnitude: f32 = vals.iter().map(|x| x * x).sum::<f32>().sqrt();
+                // The square of a large or small f32 is not one
+                let magnitude = vals
+                    .iter()
+                    .map(|&x| f64::from(x).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
 
                 if magnitude == 0.0 {
                     return Err(Error::InvalidParameter(
@@ -483,7 +491,10 @@ impl Vector {
                     ));
                 }
 
-                let result: Vec<f32> = vals.iter().map(|x| x / magnitude).collect();
+                let result: Vec<f32> = vals
+                    .iter()
+                    .map(|&x| (f64::from(x) / magnitude) as f32)
+                    .collect();
                 Ok(Vector::from_f32(&result))
             }
             VectorType::Int8 => Err(Error::InvalidVectorType(
@@ -597,7 +608,7 @@ impl Vector {
             .map(|&v| {
                 // Clamp to [-1, 1] range and scale to int8
                 let clamped = v.clamp(-1.0, 1.0);
-                (clamped * 127.0).round() as i8
+                (clamped * INDEX_INT8_SCALE).round() as i8
             })
             .collect();
 

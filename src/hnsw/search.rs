@@ -266,14 +266,16 @@ pub fn search_hnsw(
     ef_search: Option<i32>,
     stmt_cache: Option<&HnswStmtCache>,
 ) -> Result<Vec<(i64, f32)>> {
-    // Check if index is empty
-    if metadata.entry_point_rowid == -1 {
+    // Before anything else, so that a wrong query is an error in an empty index too
+    let query_vec = index_vector(metadata, query_vector)?;
+    if metadata.is_empty() {
         return Ok(Vec::new());
     }
 
-    let ef = ef_search.unwrap_or(metadata.params.ef_search).max(k as i32);
-
-    let query_vec = index_vector(metadata, query_vector)?;
+    let k_or_most = i32::try_from(k).unwrap_or(i32::MAX);
+    let ef = ef_search
+        .unwrap_or(metadata.params.ef_search)
+        .max(k_or_most);
 
     // Create search context
     let ctx = SearchContext {

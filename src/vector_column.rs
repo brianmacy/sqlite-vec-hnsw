@@ -133,6 +133,9 @@ impl VectorColumn {
             return Ok(Some(IndexChange::Remove));
         }
         let settings = self.settings(db, index)?;
+        if !insert::belongs_in_index(&settings, vector) {
+            return Ok(Some(IndexChange::Remove));
+        }
         let vector = insert::index_vector(&settings, vector)?;
         Ok(Some(IndexChange::Put { settings, vector }))
     }
@@ -217,7 +220,9 @@ impl VectorColumn {
                     return Err(Error::DamagedVector(what));
                 }
             };
-            if let Some(vector) = self.stored(rowid, bytes)? {
+            if let Some(vector) = self.stored(rowid, bytes)?
+                && insert::belongs_in_index(&settings, vector.as_bytes())
+            {
                 let vector = insert::index_vector(&settings, vector.as_bytes())?;
                 index.put(db, rowid, &mut settings, &vector)?;
                 count += 1;

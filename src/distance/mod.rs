@@ -81,17 +81,35 @@ pub fn distance<V1: VectorData, V2: VectorData>(
             a.vec_type()
         ))),
     }?;
+    // Not a sum that a wrong vector or an overflow leaves behind. Exact results are rare for others
+    let is_plain = distance.is_finite() && distance != 0.0 && distance != 1.0;
+    if is_plain || a.vec_type() != VectorType::Float32 {
+        return Ok(distance);
+    }
     // A vector with a NaN or infinite value has no distance to anything. NaN has no place in an order, so rank it last.
     // The cosine distance of such a vector can come out as 0, which would rank it first.
     let finite = |v: &[f32]| v.iter().all(|value| value.is_finite());
-    let zero_by_mistake = distance == 0.0
-        && a.vec_type() == VectorType::Float32
-        && !(finite(a.as_f32_slice()) && finite(b.as_f32_slice()));
-    Ok(if distance.is_nan() || zero_by_mistake {
-        f32::INFINITY
-    } else {
-        distance
+    let (a, b) = (a.as_f32_slice(), b.as_f32_slice());
+    if !(finite(a) && finite(b)) {
+        return Ok(f32::INFINITY);
+    }
+    Ok(match metric {
+        DistanceMetric::Cosine => cosine_f64(a, b).unwrap_or(distance),
+        _ if distance.is_nan() => f32::INFINITY,
+        _ => distance,
     })
+}
+
+/// The cosine distance, calculated with room for the squares of all f32 values. `None` when a vector is zero.
+fn cosine_f64(a: &[f32], b: &[f32]) -> Option<f32> {
+    let dot = |x: &[f32], y: &[f32]| -> f64 {
+        x.iter()
+            .zip(y)
+            .map(|(&x, &y)| f64::from(x) * f64::from(y))
+            .sum()
+    };
+    let lengths = dot(a, a).sqrt() * dot(b, b).sqrt();
+    (lengths > 0.0).then(|| (1.0 - dot(a, b) / lengths).max(0.0) as f32)
 }
 
 /// L2 distance for Float32 vectors

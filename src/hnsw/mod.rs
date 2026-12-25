@@ -129,10 +129,22 @@ pub struct HnswMetadata {
 }
 
 impl HnswMetadata {
+    /// Whether the index has no rows. -1 alone can also be the rowid of a row.
+    pub fn is_empty(&self) -> bool {
+        self.entry_point_rowid == -1 && self.entry_point_level == -1
+    }
+
+    /// Whether the index holds normalized vectors. Only `float` vectors can be.
+    fn is_normalized(&self) -> bool {
+        self.distance_metric == DistanceMetric::Cosine
+            && self.normalize_vectors
+            && self.element_type == VectorType::Float32
+    }
+
     /// Get the internal distance metric used for graph operations
     /// For Cosine with normalization, we use L2 internally for numerical stability
     pub fn internal_distance_metric(&self) -> DistanceMetric {
-        if self.distance_metric == DistanceMetric::Cosine && self.normalize_vectors {
+        if self.is_normalized() {
             DistanceMetric::L2
         } else {
             self.distance_metric
@@ -142,11 +154,16 @@ impl HnswMetadata {
     /// Convert internal L2 distance to the user-requested metric
     /// For Cosine with normalized vectors: cosine_distance = L2² / 2
     pub fn convert_distance_for_output(&self, internal_dist: f32) -> f32 {
-        if self.distance_metric == DistanceMetric::Cosine && self.normalize_vectors {
-            // L2² / 2 = cosine_distance for normalized vectors
-            (internal_dist * internal_dist) / 2.0
-        } else {
-            internal_dist
+        let is_quantized = self.index_quantization == IndexQuantization::Int8
+            && self.element_type == VectorType::Float32;
+        let distance = match is_quantized {
+            // The index holds 127 for 1.0
+            true => internal_dist / crate::vector::INDEX_INT8_SCALE,
+            false => internal_dist,
+        };
+        match self.is_normalized() {
+            true => distance * distance / 2.0,
+            false => distance,
         }
     }
 }

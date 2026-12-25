@@ -1316,11 +1316,11 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
                     );
                 }
                 let query = column.decode(query)?;
-                let k: i64 = args.get(1)?;
+                let k = usize::try_from(args.get::<i64>(1)?).unwrap_or(usize::MAX);
                 let conn = vtab.connection()?;
                 let results = match &column.index {
-                    Some(index) => column.search(&conn, index, &query, k as usize)?,
-                    None => vtab.exact_search(&conn, slot, &query, k as usize)?,
+                    Some(index) => column.search(&conn, index, &query, k)?,
+                    None => vtab.exact_search(&conn, slot, &query, k)?,
                 };
 
                 self.rowids = results.iter().map(|(rowid, _)| *rowid).collect();

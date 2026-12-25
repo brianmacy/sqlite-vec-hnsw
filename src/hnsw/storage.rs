@@ -436,9 +436,9 @@ pub unsafe fn fetch_nodes_batch_cached(
     for (i, &rowid) in rowids.iter().enumerate() {
         ffi::sqlite3_bind_int64(guard.as_ptr(), (i + 1) as i32, rowid);
     }
-    // Pad with -1 for unused slots (won't match any rowid)
+    // Unused slots repeat the first rowid, which gives no second row for it. Any other number could be another row
     for i in rowids.len()..padded_size {
-        ffi::sqlite3_bind_int64(guard.as_ptr(), (i + 1) as i32, -1);
+        ffi::sqlite3_bind_int64(guard.as_ptr(), (i + 1) as i32, rowids[0]);
     }
 
     // Collect results

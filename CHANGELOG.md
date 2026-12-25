@@ -32,6 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An interrupted `vec_rebuild_hnsw` left a transaction open, and what was written after it was lost when the program
   closed the database. An interrupt or a lock has its own error code.
 - A search uses the vector column it names. It always used the first one, and gave wrong rows or an error.
+- The cosine distance and `vec_normalize` are right for very large and very small values (from about 1e19, below about
+  1e-19). The distance came out as 0, 1 or 2, and normalizing gave zeros or an error.
+- An index with `index_quantization=int8` returns distances on the scale of the vectors. L2 and L1 distances were 127
+  times too large, and cosine distances 16129 times. Values outside -1 to 1 are still cut off in such an index, except
+  with the cosine distance.
+- A cosine index on an `int8` column uses the cosine distance. It used another one, both to order rows and in the
+  result. Run `vec_rebuild_hnsw` on such an index: its links were made with the other distance.
+- `k` can be larger than 2147483647. The search returned fewer rows, or one.
+- A row can have the rowid -1 in a table with an index. It was not found when it was alone, and could be found twice.
+- A query of the wrong length is an error ("Dimension mismatch") in every search, also in an empty index. A damaged
+  vector in the database has an error of its own, "Stored vector is damaged". Both were "Vector parsing error".
+- An index with settings for another type or number of dimensions than its column is an error.
 - The index of a table in an attached database, or of a temporary table, is in the database of that table. It was
   created in `main`: two tables with the same name shared one index, dropping one removed the index of the other, and
   the file had no index when it was opened by itself. An index that is still in `main` is not used; run
@@ -48,8 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `vec_rebuild_hnsw` changes nothing when it fails. It could lose the vectors, and left the index empty. It always failed
   on a table with a NULL vector, and while another statement on the connection was reading.
 - A NULL vector reads back as NULL. It read as `[]`, and then no other column of its row could be updated.
-- A vector with a NaN or infinite value ranks last. In an index it could end the process, and in exact search with the
-  cosine distance it could rank first.
+- A vector with a NaN or infinite value is stored, but not added to an index, so searches of the index do not return it.
+  It could end the process, and it hid other rows. Exact search ranks it last; with the cosine distance it could rank
+  first. Run `vec_rebuild_hnsw` on an index that has such vectors.
 - `ef_construction=0` works like 1. It ended the process at the third insert.
 - A malformed vector column (`float[ 3]`) in a table definition is an error. It ended the process.
 - A quoted column name (`"vec" float[3] hnsw()`) works with an HNSW index. It gave a syntax error.

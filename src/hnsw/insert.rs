@@ -240,7 +240,7 @@ fn would_survive_prune(
 /// * `metadata` - HNSW index metadata (will be updated)
 /// * `tables` - Tables of the index
 /// * `rowid` - Rowid for the new vector
-/// * `vector` - Vector data as bytes
+/// * `vector` - Vector data as bytes. Nothing is inserted when a value is NaN or infinite: it has no distance to others.
 ///
 /// # Algorithm
 /// 1. Generate random level for new node
@@ -258,8 +258,21 @@ pub fn insert_hnsw(
     vector: &[u8],
     stmt_cache: Option<&HnswStmtCache>,
 ) -> Result<()> {
+    if !belongs_in_index(metadata, vector) {
+        return Ok(());
+    }
     let vector = index_vector(metadata, vector)?;
     insert_index_vector(db, metadata, tables, rowid, &vector, stmt_cache)
+}
+
+/// Whether a vector has a distance to others. One with a NaN or infinite value has none: in the graph it would be as far
+/// from everything as from its neighbors, and searches would not get past it.
+pub(crate) fn belongs_in_index(metadata: &HnswMetadata, vector: &[u8]) -> bool {
+    let (values, _) = vector.as_chunks::<4>();
+    metadata.element_type != VectorType::Float32
+        || values
+            .iter()
+            .all(|&value| f32::from_ne_bytes(value).is_finite())
 }
 
 /// The form of a vector that the index stores and compares: normalized for the cosine distance, then quantized if the
@@ -312,7 +325,7 @@ pub(crate) fn insert_index_vector(
     )?;
 
     // Handle first node case
-    if metadata.entry_point_rowid == -1 {
+    if metadata.is_empty() {
         metadata.entry_point_rowid = rowid;
         metadata.entry_point_level = level;
         metadata.num_nodes = 1;
