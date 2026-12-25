@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A damaged database file gives an error. An index vector of the wrong length, or an index with impossible settings,
+  ended the process or searched without end. A panic in the table code is an error too, instead of ending the process.
+- Exact search on an `int8` column without an index ended the process, also with valid data. It read every column as
+  `float`; `bit` columns got wrong distances, and now use the Hamming distance.
+- Exact search with a query of the wrong length, or over a stored vector of the wrong length, is an error. It returned no
+  rows, or left the row out. Reading such a vector is an error too, instead of returning part of it.
+- `vec_rebuild_hnsw` changes nothing when it fails. It could lose the vectors, and left the index empty. It always failed
+  on a table with a NULL vector, and while another statement on the connection was reading.
+- A NULL vector reads back as NULL. It read as `[]`, and then no other column of its row could be updated.
+- A vector with a NaN or infinite value ranks last. In an index it could end the process, and in exact search with the
+  cosine distance it could rank first.
+- `ef_construction=0` works like 1. It ended the process at the third insert.
 - A malformed vector column (`float[ 3]`) in a table definition is an error. It ended the process.
 - A quoted column name (`"vec" float[3] hnsw()`) works with an HNSW index. It gave a syntax error.
 

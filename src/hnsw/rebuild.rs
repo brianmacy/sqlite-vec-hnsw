@@ -7,8 +7,8 @@ use rusqlite::Connection;
 /// Rebuild HNSW index from scratch
 ///
 /// # Algorithm
-/// 1. Clear existing HNSW shadow tables (DELETE FROM)
-/// 2. Reset metadata (entry point = -1, num_nodes = 0)
+/// 1. Reset metadata (entry point = -1, num_nodes = 0)
+/// 2. Clear existing HNSW shadow tables (DELETE FROM)
 /// 3. Query all vectors from virtual table
 /// 4. Re-insert each vector into HNSW index
 ///
@@ -24,7 +24,7 @@ pub fn rebuild_hnsw_index(
     new_params: Option<HnswParams>,
 ) -> Result<i32> {
     // Step 1: Load existing metadata
-    let mut metadata = HnswMetadata::load_from_db(db, table_name, column_name)?
+    let mut metadata = HnswMetadata::load_unchecked(db, table_name, column_name)?
         .ok_or_else(|| Error::InvalidParameter("HNSW index not initialized".to_string()))?;
 
     // Update parameters if provided
@@ -32,14 +32,16 @@ pub fn rebuild_hnsw_index(
         metadata.params = params;
     }
 
-    // Step 2: Clear HNSW shadow tables
-    clear_hnsw_tables(db, table_name, column_name)?;
-
-    // Step 3: Reset metadata
+    // Step 2: Reset metadata, then check what is kept before clearing anything
     metadata.entry_point_rowid = -1;
     metadata.entry_point_level = -1;
     metadata.num_nodes = 0;
     metadata.hnsw_version = 1;
+    metadata.check()?;
+
+    // Step 3: Clear HNSW shadow tables
+    clear_hnsw_tables(db, table_name, column_name)?;
+
     metadata.save_to_db(db, table_name, column_name)?;
 
     // Step 4: Get all rowids from unified _data table

@@ -11,6 +11,21 @@ use crate::error::{Error, Result};
 use crate::vtab::StmtHandleGuard;
 use rusqlite::{Connection, OptionalExtension, ffi};
 
+/// Copy a blob column of the current row; empty when it is NULL.
+///
+/// # Safety
+/// `stmt` must be on a row that has this column.
+unsafe fn column_blob(stmt: *mut ffi::sqlite3_stmt, column: i32) -> Vec<u8> {
+    unsafe {
+        let data = ffi::sqlite3_column_blob(stmt, column).cast::<u8>();
+        let len = ffi::sqlite3_column_bytes(stmt, column) as usize;
+        if data.is_null() {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(data, len).to_vec()
+    }
+}
+
 /// HNSW node data
 #[derive(Debug, Clone)]
 pub struct HnswNode {
@@ -51,11 +66,8 @@ pub fn fetch_node_data(
                 let node_rowid = ffi::sqlite3_column_int64(guard.as_ptr(), 0);
                 let level = ffi::sqlite3_column_int(guard.as_ptr(), 1);
 
-                let blob_ptr = ffi::sqlite3_column_blob(guard.as_ptr(), 2);
-                let blob_len = ffi::sqlite3_column_bytes(guard.as_ptr(), 2);
-                // CRITICAL: Copy data BEFORE guard drops (blob_ptr becomes invalid after reset)
-                let vector =
-                    std::slice::from_raw_parts(blob_ptr as *const u8, blob_len as usize).to_vec();
+                // CRITICAL: Copy data BEFORE guard drops (it becomes invalid after reset)
+                let vector = column_blob(guard.as_ptr(), 2);
 
                 // Guard drops here, automatically resets statement
                 return Ok(Some(HnswNode {
@@ -474,14 +486,8 @@ pub unsafe fn fetch_nodes_batch_cached(
             let rowid = ffi::sqlite3_column_int64(guard.as_ptr(), 0);
             let level = ffi::sqlite3_column_int(guard.as_ptr(), 1);
 
-            let blob_ptr = ffi::sqlite3_column_blob(guard.as_ptr(), 2);
-            let blob_len = ffi::sqlite3_column_bytes(guard.as_ptr(), 2);
             // Copy blob data before guard drops
-            let vector = if blob_len > 0 && !blob_ptr.is_null() {
-                std::slice::from_raw_parts(blob_ptr as *const u8, blob_len as usize).to_vec()
-            } else {
-                Vec::new()
-            };
+            let vector = column_blob(guard.as_ptr(), 2);
 
             nodes.push(HnswNode {
                 rowid,

@@ -67,7 +67,7 @@ pub fn distance<V1: VectorData, V2: VectorData>(
         ));
     }
 
-    match (a.vec_type(), metric) {
+    let distance = match (a.vec_type(), metric) {
         (VectorType::Float32, DistanceMetric::L2) => distance_l2_f32(a, b),
         (VectorType::Float32, DistanceMetric::L1) => distance_l1_f32(a, b),
         (VectorType::Float32, DistanceMetric::Cosine) => distance_cosine_f32(a, b),
@@ -80,7 +80,18 @@ pub fn distance<V1: VectorData, V2: VectorData>(
             metric,
             a.vec_type()
         ))),
-    }
+    }?;
+    // A vector with a NaN or infinite value has no distance to anything. NaN has no place in an order, so rank it last.
+    // The cosine distance of such a vector can come out as 0, which would rank it first.
+    let finite = |v: &[f32]| v.iter().all(|value| value.is_finite());
+    let zero_by_mistake = distance == 0.0
+        && a.vec_type() == VectorType::Float32
+        && !(finite(a.as_f32_slice()) && finite(b.as_f32_slice()));
+    Ok(if distance.is_nan() || zero_by_mistake {
+        f32::INFINITY
+    } else {
+        distance
+    })
 }
 
 /// L2 distance for Float32 vectors

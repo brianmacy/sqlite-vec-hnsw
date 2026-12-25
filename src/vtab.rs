@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::hnsw::{self, HnswMetadata};
 use crate::shadow;
 use crate::sql_name::{checked, index_name};
-use crate::vector::{IndexQuantization, Vector, VectorType};
+use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
 use rusqlite::vtab::{
     Context, CreateVTab, Filters, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection,
     VTabCursor, sqlite3_vtab, sqlite3_vtab_cursor,
@@ -1373,10 +1373,10 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
 
                 // Update metadata if it exists
                 if let Ok(Some(mut meta)) =
-                    HnswMetadata::load_from_db(&conn, &self.table_name, &col.name)
+                    HnswMetadata::load_unchecked(&conn, &self.table_name, &col.name)
                 {
                     meta.num_nodes = meta.num_nodes.saturating_sub(1);
-                    meta.hnsw_version += 1;
+                    meta.hnsw_version = meta.hnsw_version.wrapping_add(1);
 
                     // If we deleted the entry point, need to find a new one
                     if meta.entry_point_rowid == rowid {
@@ -1482,11 +1482,7 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
 
                 if let Some(data) = vector_data {
                     // Validate the byte size matches expected dimensions
-                    let expected_bytes = match vec_type {
-                        VectorType::Float32 => dimensions * 4,
-                        VectorType::Int8 => *dimensions,
-                        VectorType::Bit => dimensions.div_ceil(8),
-                    };
+                    let expected_bytes = vec_type.byte_len(*dimensions);
 
                     if data.len() != expected_bytes {
                         drop(conn);
@@ -1760,11 +1756,7 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
 
                 if let Some(ref data) = vector_data {
                     // Validate byte size
-                    let expected_bytes = match vec_type {
-                        VectorType::Float32 => dimensions * 4,
-                        VectorType::Int8 => *dimensions,
-                        VectorType::Bit => dimensions.div_ceil(8),
-                    };
+                    let expected_bytes = vec_type.byte_len(*dimensions);
 
                     if data.len() != expected_bytes {
                         drop(conn);
@@ -2156,12 +2148,20 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
                 let k: i64 = args.get(1)?;
 
                 // Check if HNSW is enabled for this column and get distance metric
-                let (hnsw_enabled, distance_metric) =
-                    if let ColumnType::Vector { hnsw_params, .. } = &col.col_type {
-                        (hnsw_params.enabled, hnsw_params.distance_metric)
-                    } else {
-                        (false, DistanceMetric::Cosine) // Default to cosine
-                    };
+                let ColumnType::Vector {
+                    dimensions,
+                    hnsw_params,
+                    ..
+                } = &col.col_type
+                else {
+                    unreachable!() // We already filtered for Vector columns
+                };
+                let hnsw_enabled = hnsw_params.enabled;
+                // Bits have no other distance
+                let distance_metric = match vec_type {
+                    VectorType::Bit => DistanceMetric::Hamming,
+                    _ => hnsw_params.distance_metric,
+                };
 
                 // Compute vec_col_idx: the index among vector columns only (0 for first vector column)
                 let vec_col_idx = vtab
@@ -2299,7 +2299,8 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
                             &vtab.schema_name,
                             &vtab.table_name,
                             vec_col_idx,
-                            &query_vector,
+                            &Vector::from_blob(&query_vector, vec_type, *dimensions)
+                                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?,
                             k as usize,
                             distance_metric,
                         )
@@ -2413,7 +2414,8 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
             let _ = (hnsw_params, index_quantization);
 
             match vector_data {
-                Some(data) => {
+                // A NULL vector is stored as an empty blob
+                Some(data) if !data.is_empty() => {
                     // Convert binary blob to Vector and then to JSON for human-readable output
                     let vector = Vector::from_blob(&data, *vec_type, *dimensions)
                         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
@@ -2422,7 +2424,7 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
                         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
                     ctx.set_result(&json)?
                 }
-                None => ctx.set_result(&rusqlite::types::Null)?,
+                _ => ctx.set_result(&rusqlite::types::Null)?,
             }
             return Ok(());
         }
@@ -2586,48 +2588,30 @@ fn brute_force_search(
     schema: &str,
     table_name: &str,
     column_idx: usize,
-    query_vector: &[u8],
+    query: &Vector,
     k: usize,
     distance_metric: DistanceMetric,
 ) -> Result<Vec<(i64, f32)>> {
     use crate::distance;
-    use crate::vector::Vector;
 
     // Get all rowids from unified _data table
     let rowids = shadow::get_all_rowids(conn, schema, table_name)?;
 
-    // Parse query vector to get its properties
-    let query_vec = Vector::from_blob(query_vector, VectorType::Float32, query_vector.len() / 4)
-        .map_err(|_| Error::InvalidParameter("Invalid query vector format".to_string()))?;
-
     // Calculate distances for all vectors
     let mut distances = Vec::with_capacity(rowids.len());
     for rowid in rowids {
-        // Read vector from unified _data table
-        let vector_bytes = match shadow::read_vector(conn, schema, table_name, column_idx, rowid) {
-            Ok(Some(bytes)) if !bytes.is_empty() => bytes,
-            Ok(Some(_)) => continue, // Empty vector (NULL), skip
-            Ok(None) => continue,    // No row found, skip
-            Err(_) => continue,      // Error reading vector, skip
+        // Read vector from unified _data table; a NULL vector is an empty blob, and is not a result
+        let bytes = match shadow::read_vector(conn, schema, table_name, column_idx, rowid)? {
+            Some(bytes) if !bytes.is_empty() => bytes,
+            _ => continue,
         };
-
-        // Parse vector and calculate distance
-        let vec =
-            match Vector::from_blob(&vector_bytes, VectorType::Float32, vector_bytes.len() / 4) {
-                Ok(v) => v,
-                Err(_) => continue, // Invalid vector, skip
-            };
-
-        let dist = match distance::distance(&query_vec, &vec, distance_metric) {
-            Ok(d) => d,
-            Err(_) => continue, // Error calculating distance, skip
-        };
-
+        let vector = VectorRef::from_blob(&bytes, query.vec_type(), query.dimensions())?;
+        let dist = distance::distance(query, &vector, distance_metric)?;
         distances.push((rowid, dist));
     }
 
     // Sort by distance and take top k
-    distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    distances.sort_by(|a, b| a.1.total_cmp(&b.1));
     distances.truncate(k);
 
     Ok(distances)

@@ -92,6 +92,9 @@ impl HnswParams {
     }
 }
 
+/// Highest level an index can have. Each level holds a fraction of the one below it, so real indexes stay far under it.
+const MAX_LEVEL: i32 = 64;
+
 /// HNSW index metadata (page-cache based - only ~64 bytes in memory)
 #[derive(Debug, Clone)]
 pub struct HnswMetadata {
@@ -190,8 +193,39 @@ impl HnswMetadata {
         }
     }
 
-    /// Load metadata from shadow table (single row schema)
+    /// Load metadata from shadow table (single row schema). An error if an index cannot have these values.
     pub fn load_from_db(
+        db: &Connection,
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<Option<Self>> {
+        let metadata = Self::load_unchecked(db, table_name, column_name)?;
+        if let Some(metadata) = &metadata {
+            metadata.check()?;
+        }
+        Ok(metadata)
+    }
+
+    /// An error if searching or inserting with these values would fail or not end: they come from the database file.
+    pub(crate) fn check(&self) -> Result<()> {
+        for (name, value, valid) in [
+            ("max_level", self.params.max_level, 1..=MAX_LEVEL),
+            ("entry_point_level", self.entry_point_level, -1..=MAX_LEVEL),
+            ("dimensions", self.dimensions, 1..=i32::MAX),
+        ] {
+            if !valid.contains(&value) {
+                return Err(Error::InvalidState(format!(
+                    "HNSW index setting {name} is {value}, not {} to {}; the index is damaged",
+                    valid.start(),
+                    valid.end()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Load metadata as it is in the shadow table, to repair or replace it.
+    pub(crate) fn load_unchecked(
         db: &Connection,
         table_name: &str,
         column_name: &str,
@@ -418,6 +452,7 @@ impl HnswMetadata {
             self.entry_point_rowid = entry_rowid;
             self.entry_point_level = entry_level;
             self.num_nodes = num_nodes;
+            self.check()?;
         }
 
         Ok(())
@@ -448,7 +483,7 @@ impl HnswMetadata {
         }
         // Guard drops here, automatically resets statement
 
-        Ok(())
+        self.check()
     }
 }
 
