@@ -72,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `INSERT` of a rowid that exists is an error ("UNIQUE constraint failed"), as for other tables. It replaced the row. Use
   `INSERT OR REPLACE` for that. `INSERT OR IGNORE`, `OR ABORT`, `OR FAIL` and `OR ROLLBACK` do what they say.
+- `vec_distance_l2`, `vec_distance_l1` and `vec_distance_cosine` return Infinity when a vector holds a NaN or infinite
+  value. L2 and L1 returned NULL for NaN; cosine returned 0, a perfect match. An index or stored generated column that
+  uses one of these functions on such a vector needs `REINDEX` or a rewrite of the row.
+- `vec_add`, `vec_sub`, `vec_normalize`, `vec_slice`, `vec_quantize_int8` and `vec_quantize_binary` give an error for a
+  blob whose length is not a multiple of 4. They ignored the extra bytes.
 - `CREATE VIRTUAL TABLE` refuses definitions that never worked: `M` below 2 or above 1073741823, 0 dimensions or more
   than 2147483647, `distance=hamming` on a `float` or `int8` column (it used L2), and `hnsw()` on a `bit` column. Tables
   that have them still open.

@@ -275,15 +275,17 @@ SELECT vec_type(embedding);          -- 'float32', 'int8', or 'bit'
 -- Convert to JSON
 SELECT vec_to_json(embedding);
 
+-- These take and return blobs. vec_f32() makes one from JSON, vec_to_json() shows one.
+
 -- Vector arithmetic
-SELECT vec_add('[1,2,3]', '[4,5,6]');     -- [5,7,9]
-SELECT vec_sub('[4,5,6]', '[1,2,3]');     -- [3,3,3]
+SELECT vec_to_json(vec_add(vec_f32('[1,2,3]'), vec_f32('[4,5,6]')));  -- [5.0,7.0,9.0]
+SELECT vec_to_json(vec_sub(vec_f32('[4,5,6]'), vec_f32('[1,2,3]')));  -- [3.0,3.0,3.0]
 
 -- Normalization
-SELECT vec_normalize('[3,4]');            -- [0.6, 0.8]
+SELECT vec_to_json(vec_normalize(vec_f32('[3,4]')));                  -- [0.6,0.8]
 
--- Slicing
-SELECT vec_slice('[1,2,3,4,5]', 1, 3);    -- [2,3,4]
+-- Slicing: from start, up to but not including end, counted from 0
+SELECT vec_to_json(vec_slice(vec_f32('[1,2,3,4,5]'), 1, 3));          -- [2.0,3.0]
 ```
 
 ## Table Schema Options
@@ -465,6 +467,10 @@ cargo run --example similarity_search
 - Maximum vector dimensions: Implementation-dependent (tested up to 768D)
 - HNSW is approximate: Does not guarantee exact KNN results (typically >95% recall)
 - Partition keys and metadata filtering: Not yet implemented
+- `ALTER TABLE ... RENAME` does not rename the tables behind a vec0 table, which then no longer works. Rename it back to
+  recover it.
+- `hnsw()` works on `float` and `int8` columns, not on `bit` columns. `M` must be at least 2.
+- Vectors with a NaN or infinite value are stored, but are not in an HNSW index.
 
 ## Reference
 
