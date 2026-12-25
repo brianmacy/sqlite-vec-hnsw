@@ -2,6 +2,7 @@
 
 use crate::distance::{DistanceMetric, distance};
 use crate::error::{Error, Result};
+use crate::hnsw::HnswParams;
 use crate::sql_name::checked;
 use crate::vector::{Vector, VectorType};
 use rusqlite::Connection;
@@ -434,6 +435,79 @@ fn register_vec_debug(_db: &Connection) -> Result<()> {
     ))
 }
 
+/// Rebuild an index by writing every vector again. Returns how many there were.
+fn rebuild_hnsw(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+    new_m: Option<i32>,
+    new_ef_construction: Option<i32>,
+) -> rusqlite::Result<i64> {
+    // Step 1: Count non-NULL vectors
+    let count_query = format!(
+        "SELECT COUNT(*) FROM \"{}\" WHERE \"{}\" IS NOT NULL",
+        table_name, column_name
+    );
+    let vector_count: i64 = conn.query_row(&count_query, [], |row| row.get(0))?;
+
+    // Note: We don't explicitly clear HNSW tables because:
+    // 1. Vec0Tab has cached prepared statements that hold locks
+    // 2. The UPDATE restore operation will clean up old nodes per-rowid
+    // 3. Resetting metadata (entry_point=-1) ensures fresh graph construction
+    let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
+
+    // Step 3: Reset/update metadata (single-row schema)
+    // Build UPDATE with optional new params
+    let mut update_parts = vec![
+        "entry_point_rowid = -1".to_string(),
+        "entry_point_level = -1".to_string(),
+        "num_nodes = 0".to_string(),
+        "hnsw_version = 1".to_string(),
+        format!("max_level = {}", HnswParams::default().max_level),
+    ];
+    if let Some(m) = new_m {
+        update_parts.push(format!("m = {}", m));
+        update_parts.push(format!("max_m0 = {}", m * 2));
+    }
+    if let Some(ef) = new_ef_construction {
+        update_parts.push(format!("ef_construction = {}", ef));
+    }
+    conn.execute(
+        &format!(
+            "UPDATE \"{}\" SET {} WHERE id = 1",
+            meta_table,
+            update_parts.join(", ")
+        ),
+        [],
+    )?;
+
+    // Step 4: Trigger rebuild by copying to temp, delete, and re-insert
+    // This causes all vectors to be re-inserted through the HNSW insert path
+    conn.execute(
+        &format!("CREATE TEMP TABLE _rebuild_temp AS SELECT rowid, \"{}\" FROM \"{}\" WHERE \"{}\" IS NOT NULL",
+            column_name, table_name, column_name),
+        []
+    )?;
+
+    conn.execute(
+        &format!(
+            "UPDATE \"{}\" SET \"{}\" = NULL WHERE \"{}\" IS NOT NULL",
+            table_name, column_name, column_name
+        ),
+        [],
+    )?;
+
+    conn.execute(
+        &format!("UPDATE \"{}\" SET \"{}\" = (SELECT \"{}\" FROM _rebuild_temp WHERE _rebuild_temp.rowid = \"{}\".rowid) WHERE rowid IN (SELECT rowid FROM _rebuild_temp)",
+            table_name, column_name, column_name, table_name),
+        []
+    )?;
+
+    conn.execute("DROP TABLE _rebuild_temp", [])?;
+
+    Ok(vector_count)
+}
+
 fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
     db.create_scalar_function(
         "vec_rebuild_hnsw",
@@ -476,60 +550,14 @@ fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
             // Get database connection using Context::get_connection()
             let conn = unsafe { ctx.get_connection()? };
 
-            // Step 1: Count non-NULL vectors
-            let count_query = format!(
-                "SELECT COUNT(*) FROM \"{}\" WHERE \"{}\" IS NOT NULL",
-                table_name, column_name
-            );
-            let vector_count: i64 = conn.query_row(&count_query, [], |row| row.get(0))?;
-
-            // Note: We don't explicitly clear HNSW tables because:
-            // 1. Vec0Tab has cached prepared statements that hold locks
-            // 2. The UPDATE restore operation will clean up old nodes per-rowid
-            // 3. Resetting metadata (entry_point=-1) ensures fresh graph construction
-            let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
-
-            // Step 3: Reset/update metadata (single-row schema)
-            // Build UPDATE with optional new params
-            let mut update_parts = vec![
-                "entry_point_rowid = -1".to_string(),
-                "entry_point_level = -1".to_string(),
-                "num_nodes = 0".to_string(),
-                "hnsw_version = 1".to_string(),
-            ];
-            if let Some(m) = new_m {
-                update_parts.push(format!("m = {}", m));
-                update_parts.push(format!("max_m0 = {}", m * 2));
+            // The vectors are cleared and written again: a failure on the way must not lose them
+            conn.execute_batch("SAVEPOINT vec_rebuild_hnsw")?;
+            let rebuilt = rebuild_hnsw(&conn, &table_name, &column_name, new_m, new_ef_construction);
+            if rebuilt.is_err() {
+                conn.execute_batch("ROLLBACK TO vec_rebuild_hnsw")?;
             }
-            if let Some(ef) = new_ef_construction {
-                update_parts.push(format!("ef_construction = {}", ef));
-            }
-            conn.execute(
-                &format!("UPDATE \"{}\" SET {} WHERE id = 1", meta_table, update_parts.join(", ")),
-                []
-            )?;
-
-            // Step 4: Trigger rebuild by copying to temp, delete, and re-insert
-            // This causes all vectors to be re-inserted through the HNSW insert path
-            conn.execute(
-                &format!("CREATE TEMP TABLE _rebuild_temp AS SELECT rowid, \"{}\" FROM \"{}\" WHERE \"{}\" IS NOT NULL",
-                    column_name, table_name, column_name),
-                []
-            )?;
-
-            conn.execute(
-                &format!("UPDATE \"{}\" SET \"{}\" = NULL WHERE \"{}\" IS NOT NULL",
-                    table_name, column_name, column_name),
-                []
-            )?;
-
-            conn.execute(
-                &format!("UPDATE \"{}\" SET \"{}\" = (SELECT \"{}\" FROM _rebuild_temp WHERE _rebuild_temp.rowid = \"{}\".rowid) WHERE rowid IN (SELECT rowid FROM _rebuild_temp)",
-                    table_name, column_name, column_name, table_name),
-                []
-            )?;
-
-            conn.execute("DROP TABLE _rebuild_temp", [])?;
+            conn.execute_batch("RELEASE vec_rebuild_hnsw")?;
+            let vector_count = rebuilt?;
 
             Ok(format!("Rebuilt HNSW index for {}.{}: {} vectors", table_name, column_name, vector_count))
         },

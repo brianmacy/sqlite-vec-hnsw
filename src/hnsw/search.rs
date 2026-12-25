@@ -338,6 +338,9 @@ pub fn search_hnsw(
 /// searches still work, their memory only grows as needed.
 const MAX_RESERVED_RESULTS: usize = 1 << 16;
 
+/// Most rowids to keep a visited bit for (16 MB); larger ones go in a hash set. The node count comes from the file too.
+const MAX_VISITED_BITS: usize = 1 << 27;
+
 /// Search a single layer for nearest neighbors
 ///
 /// This is the core HNSW search algorithm at one layer
@@ -347,13 +350,17 @@ pub fn search_layer(
     ef: usize,
     level: i32,
 ) -> Result<Vec<(i64, f32)>> {
+    // Without room for a single result the search would lose its starting point
+    let ef = ef.max(1);
+
     // Use HybridVisited for ~100x faster lookups with dense rowids
     // Capacity is num_nodes + 1 to handle rowids 1..num_nodes
     let reserved_results = ef.min(MAX_RESERVED_RESULTS);
     let visited_capacity = usize::try_from(ctx.metadata.num_nodes)
         .unwrap_or(0)
         .saturating_add(1)
-        .max(reserved_results * 10);
+        .max(reserved_results * 10)
+        .min(MAX_VISITED_BITS);
     let mut visited = HybridVisited::new(visited_capacity);
     // candidates: min-heap - we explore closest candidates first
     let mut candidates: BinaryHeap<MinCandidate> = BinaryHeap::with_capacity(reserved_results * 2);
@@ -386,7 +393,7 @@ pub fn search_layer(
         &entry_node.vector,
         stored_element_type,
         ctx.metadata.dimensions as usize,
-    );
+    )?;
 
     let entry_dist = distance::distance(
         ctx.query_vec,
@@ -510,7 +517,7 @@ pub fn search_layer(
                 &neighbor_node.vector,
                 stored_element_type,
                 ctx.metadata.dimensions as usize,
-            );
+            )?;
 
             let neighbor_dist = distance::distance(
                 ctx.query_vec,
@@ -519,7 +526,11 @@ pub fn search_layer(
             )?;
 
             // Check if this neighbor is better than our worst result (or we have room)
-            if results.len() < ef || neighbor_dist < results.peek().unwrap().distance {
+            if results.len() < ef
+                || results
+                    .peek()
+                    .is_none_or(|worst| neighbor_dist < worst.distance)
+            {
                 candidates.push(MinCandidate {
                     rowid: neighbor_node.rowid,
                     distance: neighbor_dist,
@@ -543,7 +554,7 @@ pub fn search_layer(
         results.into_iter().map(|c| (c.rowid, c.distance)).collect();
 
     // Sort by distance ascending (closest first)
-    final_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    final_results.sort_by(|a, b| a.1.total_cmp(&b.1));
 
     Ok(final_results)
 }

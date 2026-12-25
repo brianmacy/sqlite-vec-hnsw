@@ -44,6 +44,30 @@ impl VectorType {
             VectorType::Bit => "bit",
         }
     }
+
+    /// Bytes that a vector of this type with `dimensions` values takes up
+    #[inline]
+    pub fn byte_len(self, dimensions: usize) -> usize {
+        match self {
+            VectorType::Float32 => dimensions.saturating_mul(4),
+            VectorType::Int8 => dimensions,
+            VectorType::Bit => dimensions.div_ceil(8),
+        }
+    }
+
+    /// An error unless `blob` is exactly as long as `dimensions` values of this type
+    #[inline]
+    fn check_len(self, blob: &[u8], dimensions: usize) -> Result<()> {
+        let expected = self.byte_len(dimensions);
+        if blob.len() == expected {
+            return Ok(());
+        }
+        Err(Error::InvalidVectorFormat(format!(
+            "expected {expected} bytes for {dimensions} {} values, got {}",
+            self.as_str(),
+            blob.len()
+        )))
+    }
 }
 
 /// Index quantization type for HNSW index storage
@@ -119,7 +143,7 @@ pub trait VectorData {
 /// # Example
 /// ```ignore
 /// // Hot path - no allocation
-/// let vec_ref = VectorRef::from_blob(&blob_data, VectorType::Float32, 768);
+/// let vec_ref = VectorRef::from_blob(&blob_data, VectorType::Float32, 768)?;
 /// let dist = distance::compute(metric, &query_vec, &vec_ref)?;
 /// ```
 #[derive(Debug, Clone, Copy)]
@@ -132,14 +156,15 @@ pub struct VectorRef<'a> {
 impl<'a> VectorRef<'a> {
     /// Create a borrowed vector reference from a byte slice
     ///
-    /// This is zero-copy - no allocation occurs.
+    /// This is zero-copy - no allocation occurs. An error if the slice has the wrong length.
     #[inline]
-    pub fn from_blob(blob: &'a [u8], vec_type: VectorType, dimensions: usize) -> Self {
-        VectorRef {
+    pub fn from_blob(blob: &'a [u8], vec_type: VectorType, dimensions: usize) -> Result<Self> {
+        vec_type.check_len(blob, dimensions)?;
+        Ok(VectorRef {
             vec_type,
             dimensions,
             data: blob,
-        }
+        })
     }
 
     /// Get vector type
@@ -260,9 +285,9 @@ impl Vector {
         }
     }
 
-    /// Create vector from binary blob
+    /// Create vector from binary blob. An error if the blob has the wrong length.
     pub fn from_blob(blob: &[u8], vec_type: VectorType, dimensions: usize) -> Result<Self> {
-        // TODO: Validate blob size matches expected size for type and dimensions
+        vec_type.check_len(blob, dimensions)?;
         Ok(Vector {
             vec_type,
             dimensions,
@@ -892,7 +917,7 @@ mod tests {
             blob.extend_from_slice(&v.to_le_bytes());
         }
 
-        let vec_ref = VectorRef::from_blob(&blob, VectorType::Float32, 3);
+        let vec_ref = VectorRef::from_blob(&blob, VectorType::Float32, 3).unwrap();
 
         assert_eq!(vec_ref.vec_type(), VectorType::Float32);
         assert_eq!(vec_ref.dimensions(), 3);
@@ -904,7 +929,7 @@ mod tests {
         let values: Vec<i8> = vec![-128, 0, 127];
         let blob: Vec<u8> = values.iter().map(|&v| v as u8).collect();
 
-        let vec_ref = VectorRef::from_blob(&blob, VectorType::Int8, 3);
+        let vec_ref = VectorRef::from_blob(&blob, VectorType::Int8, 3).unwrap();
 
         assert_eq!(vec_ref.vec_type(), VectorType::Int8);
         assert_eq!(vec_ref.dimensions(), 3);
@@ -921,7 +946,7 @@ mod tests {
         }
 
         let vector = Vector::from_blob(&blob, VectorType::Float32, 4).unwrap();
-        let vec_ref = VectorRef::from_blob(&blob, VectorType::Float32, 4);
+        let vec_ref = VectorRef::from_blob(&blob, VectorType::Float32, 4).unwrap();
 
         // Both should give same results via VectorData trait
         assert_eq!(
@@ -952,7 +977,7 @@ mod tests {
         }
 
         let vector = Vector::from_f32(&values);
-        let vec_ref = VectorRef::from_blob(&blob, VectorType::Float32, 3);
+        let vec_ref = VectorRef::from_blob(&blob, VectorType::Float32, 3).unwrap();
 
         assert_eq!(compute_sum(&vector), 6.0);
         assert_eq!(compute_sum(&vec_ref), 6.0);

@@ -190,7 +190,7 @@ fn prune_neighbor_if_needed(
     PRUNE_EDGES_DELETED.fetch_add(candidates.len() as u64, Ordering::Relaxed);
 
     // Sort by stored distance (closest first) - distances are already from neighbor's perspective
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
 
     // Keep the closest max_connections, delete the rest
     let edges_to_delete: Vec<i64> = candidates
@@ -338,7 +338,7 @@ pub fn insert_hnsw(
         metadata.entry_point_rowid = rowid;
         metadata.entry_point_level = level;
         metadata.num_nodes = 1;
-        metadata.hnsw_version += 1;
+        metadata.hnsw_version = metadata.hnsw_version.wrapping_add(1);
 
         // Use cached statement if available, otherwise fallback
         if let Some(cache) = stmt_cache {
@@ -511,8 +511,8 @@ pub fn insert_hnsw(
     }
 
     // Update metadata (always increment num_nodes and version)
-    metadata.num_nodes += 1;
-    metadata.hnsw_version += 1;
+    metadata.num_nodes = metadata.num_nodes.saturating_add(1);
+    metadata.hnsw_version = metadata.hnsw_version.wrapping_add(1);
 
     // Use cached statement if available (FAST PATH - like C)
     #[cfg(feature = "timing")]
