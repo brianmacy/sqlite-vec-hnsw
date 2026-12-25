@@ -479,10 +479,14 @@ fn tells_unchanged_columns() -> bool {
 
 /// The error for a rowid that is taken, as an ordinary table gives it. SQLite handles it as the statement asks: `OR IGNORE`
 /// and so on.
-fn conflict(error: Error, table: &str) -> rusqlite::Error {
+///
+/// `extended_code` is the connection's extended error code. The one in the error is only the general code when the
+/// program has not turned extended result codes on.
+fn conflict(error: Error, extended_code: i32, table: &str) -> rusqlite::Error {
     match error {
         Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
-            if code.extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+            if code.code == rusqlite::ErrorCode::ConstraintViolation
+                && extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
         {
             let text = format!("UNIQUE constraint failed: {table}.rowid");
             rusqlite::Error::SqliteFailure(code, Some(text))
@@ -1188,8 +1192,13 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
             false => Some(shadow::prepare_delete(&conn, &schema, &table)?),
         };
         if !replacing {
-            shadow::insert_row(&conn, &schema, &table, rowid, &vectors, &columns)
-                .map_err(|error| conflict(error, &table))?;
+            shadow::insert_row(&conn, &schema, &table, rowid, &vectors, &columns).map_err(
+                |error| {
+                    // SAFETY: self.db is valid for the lifetime of the virtual table
+                    let extended_code = unsafe { ffi::sqlite3_extended_errcode(self.db) };
+                    conflict(error, extended_code, &table)
+                },
+            )?;
         }
         let mut touched = Vec::new();
         let mut result = self.index_new_row(&conn, rowid, changes, replacing, &mut touched);

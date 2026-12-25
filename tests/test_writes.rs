@@ -524,6 +524,61 @@ fn a_rowid_that_exists_is_a_conflict() {
     }
 }
 
+fn rowids(db: &Connection) -> Vec<i64> {
+    db.prepare("SELECT rowid FROM t")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Programs in C and Python get the general result codes unless they ask for the extended ones, as rusqlite does.
+fn use_general_result_codes(db: &Connection) {
+    // SAFETY: the connection is open
+    unsafe { rusqlite::ffi::sqlite3_extended_result_codes(db.handle(), 0) };
+}
+
+#[test]
+fn a_conflict_does_not_depend_on_extended_result_codes() {
+    for columns in [NOTE_PLAIN, NOTE_INDEXED] {
+        for (clause, code, rows, transaction_goes_on) in [
+            ("OR IGNORE", None, vec![21, 22], true),
+            (
+                "OR FAIL",
+                Some(ErrorCode::ConstraintViolation),
+                vec![21],
+                true,
+            ),
+            (
+                "OR ABORT",
+                Some(ErrorCode::ConstraintViolation),
+                vec![],
+                true,
+            ),
+            (
+                "OR ROLLBACK",
+                Some(ErrorCode::ConstraintViolation),
+                vec![],
+                false,
+            ),
+        ] {
+            let db = filled(columns, 10);
+            use_general_result_codes(&db);
+            db.execute_batch("BEGIN").unwrap();
+            let sql = format!(
+                "INSERT {clause} INTO t (rowid, v) VALUES (21, '[9,8,7]'), (5, '[9,8,7]'), (22, '[7,8,9]')"
+            );
+            let error = db.execute(&sql, []).err();
+            assert_eq!(error.and_then(|e| e.sqlite_error_code()), code, "{clause}");
+            assert_eq!(!db.is_autocommit(), transaction_goes_on, "{clause}");
+            let expected: Vec<i64> = all(10).into_iter().chain(rows).collect();
+            let found = rowids(&db);
+            assert_eq!(found, expected, "{clause}");
+        }
+    }
+}
+
 #[test]
 fn several_rows_with_a_conflict_in_the_middle() {
     let values = "(21, '[9,8,7]', 'a'), (5, '[9,8,7]', 'b'), (22, '[7,8,9]', 'c')";
@@ -545,13 +600,7 @@ fn several_rows_with_a_conflict_in_the_middle() {
                 "{clause}"
             );
             let expected: Vec<i64> = all(10).into_iter().chain(rows).collect();
-            let found: Vec<i64> = db
-                .prepare("SELECT rowid FROM t")
-                .unwrap()
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
+            let found = rowids(&db);
             assert_eq!(found, expected, "{clause}");
             let replaced = clause == "OR REPLACE";
             assert_eq!(note(&db, 5), replaced.then(|| "b".to_string()), "{clause}");

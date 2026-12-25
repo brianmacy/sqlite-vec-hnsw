@@ -39,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the cosine distance.
 - A cosine index on an `int8` column uses the cosine distance. It used another one, both to order rows and in the
   result. Run `vec_rebuild_hnsw` on such an index: its links were made with the other distance.
-- `k` can be larger than 2147483647. The search returned fewer rows, or one.
+- `k` can be larger than 2147483647. The search returned fewer rows, or one. A negative `k` means no limit; it returned
+  at most `ef_search` rows. Such a search reads the whole index, so it takes longer on a large table.
 - A row can have the rowid -1 in a table with an index. It was not found when it was alone, and could be found twice.
 - A query of the wrong length is an error ("Dimension mismatch") in every search, also in an empty index. A damaged
   vector in the database has an error of its own, "Stored vector is damaged". Both were "Vector parsing error".
