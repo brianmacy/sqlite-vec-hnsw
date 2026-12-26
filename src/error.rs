@@ -40,6 +40,23 @@ pub enum Error {
     JsonParse(#[from] serde_json::Error),
 }
 
+impl Error {
+    /// Whether this is about what is in the database file, not about reading it.
+    pub(crate) fn is_damage(&self) -> bool {
+        use rusqlite::Error as Sqlite;
+        match self {
+            Error::DamagedVector(_) => true,
+            Error::Sqlite(
+                Sqlite::InvalidColumnType(..)
+                | Sqlite::IntegralValueOutOfRange(..)
+                | Sqlite::FromSqlConversionFailure(..),
+            ) => true,
+            Error::Sqlite(error) => is_missing_table(error),
+            _ => false,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl From<Error> for rusqlite::Error {

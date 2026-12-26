@@ -10,7 +10,8 @@ use crate::hnsw::{HnswMetadata, search, storage};
 use crate::sql_name::IndexTables;
 use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
 use rusqlite::Connection;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "timing")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "timing")]
@@ -127,6 +128,19 @@ struct Graph<'a> {
     metadata: &'a HnswMetadata,
     tables: &'a IndexTables,
     stmt_cache: Option<&'a HnswStmtCache>,
+    /// Gets the links that change
+    old_links: Option<&'a RefCell<OldLinks>>,
+}
+
+impl Graph<'_> {
+    fn remember(&self, rowid: i64, level: i32, links: &[(i64, f32)]) {
+        if let Some(old_links) = self.old_links {
+            let mut old_links = old_links.borrow_mut();
+            old_links
+                .entry((rowid, level))
+                .or_insert_with(|| links.to_vec());
+        }
+    }
 }
 
 /// Most links of a node on a level.
@@ -139,21 +153,28 @@ fn max_connections(metadata: &HnswMetadata, level: i32) -> usize {
     most as usize
 }
 
+/// The links from nodes, by node and level, as they were before a change. The first ones count.
+pub(crate) type OldLinks = BTreeMap<(i64, i32), Vec<(i64, f32)>>;
+
 /// Take a node out of the index, and link the nodes that had a link to it to the ones it had links to. Without that,
 /// removing many nodes would cut others off.
+///
+/// A row has to be removable from a damaged index too. The nodes around a damaged part are not linked to each other.
 pub(crate) fn remove_index_vector(
     db: &Connection,
     metadata: &HnswMetadata,
     tables: &IndexTables,
     rowid: i64,
+    old_links: &RefCell<OldLinks>,
 ) -> Result<()> {
-    let links = storage::fetch_edges(db, tables, rowid)?;
+    let links = unless_damaged(storage::fetch_edges(db, tables, rowid))?.unwrap_or_default();
     storage::remove_node(db, tables, rowid)?;
     let graph = Graph {
         db,
         metadata,
         tables,
         stmt_cache: None,
+        old_links: Some(old_links),
     };
     let levels: BTreeSet<i32> = links.iter().map(|(_, _, level, _)| *level).collect();
     for level in levels {
@@ -165,47 +186,63 @@ pub(crate) fn remove_index_vector(
                 .filter(|&other| other != rowid)
                 .collect()
         };
-        reconnect(
-            &graph,
-            level,
-            &on_level(|link| link.0),
-            &on_level(|link| link.1),
-        )?;
+        let (from, to) = (on_level(|link| link.0), on_level(|link| link.1));
+        unless_damaged(reconnect(&graph, level, &from, &to))?;
     }
     Ok(())
 }
 
-/// Link each node of `from` to the best ones of `to`. Damaged vectors are left alone: removing a row has to work in a
-/// damaged index too.
+/// Nothing when the index is damaged. Other errors, such as an interrupt or a full disk, stay errors.
+pub(crate) fn unless_damaged<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error) if error.is_damage() => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Link each node of `from` to the best ones of `to`.
 fn reconnect(graph: &Graph, level: i32, from: &[i64], to: &[i64]) -> Result<()> {
     let metadata = graph.metadata;
     let mut nodes = storage::fetch_nodes(graph.db, graph.tables, to, None)?;
     nodes.retain(|node| stored_vector(node, metadata).is_ok());
     let limit = max_connections(metadata, level);
     for source in storage::fetch_nodes(graph.db, graph.tables, from, None)? {
-        let Ok(source_vector) = stored_vector(&source, metadata) else {
-            continue;
-        };
-        let mut links = Vec::with_capacity(nodes.len());
-        for node in nodes.iter().filter(|node| node.rowid != source.rowid) {
-            let vector = stored_vector(node, metadata)?;
-            let metric = metadata.internal_distance_metric();
-            links.push((
-                node.rowid,
-                distance::distance(&source_vector, &vector, metric)?,
-            ));
-        }
-        links.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let dropped = links_to_drop(source.rowid, &links, &nodes, limit, metadata)?;
-        let new: Vec<storage::Edge> = links
-            .into_iter()
-            .filter(|(rowid, _)| !dropped.contains(rowid))
-            .map(|(rowid, distance)| (source.rowid, rowid, level, distance))
-            .collect();
-        storage::insert_edges_batch(graph.db, graph.tables, &new)?;
-        prune_links_if_needed(graph, source.rowid, level, limit)?;
+        unless_damaged(link_to_best(graph, level, &source, &nodes, limit))?;
     }
     Ok(())
+}
+
+fn link_to_best(
+    graph: &Graph,
+    level: i32,
+    source: &storage::HnswNode,
+    nodes: &[storage::HnswNode],
+    limit: usize,
+) -> Result<()> {
+    let metadata = graph.metadata;
+    let source_vector = stored_vector(source, metadata)?;
+    let mut links = Vec::with_capacity(nodes.len());
+    for node in nodes.iter().filter(|node| node.rowid != source.rowid) {
+        let vector = stored_vector(node, metadata)?;
+        let metric = metadata.internal_distance_metric();
+        links.push((
+            node.rowid,
+            distance::distance(&source_vector, &vector, metric)?,
+        ));
+    }
+    sort_links(source.rowid, &mut links);
+    let dropped = links_to_drop(source.rowid, &links, nodes, limit, metadata)?;
+    let new: Vec<storage::Edge> = links
+        .into_iter()
+        .filter(|(rowid, _)| !dropped.iter().any(|link| link.to == *rowid))
+        .map(|(rowid, distance)| (source.rowid, rowid, level, distance))
+        .collect();
+    let before =
+        storage::fetch_neighbors_with_distances(graph.db, graph.tables, source.rowid, level, None)?;
+    graph.remember(source.rowid, level, &before);
+    storage::insert_edges_batch(graph.db, graph.tables, &new)?;
+    hand_over(graph, level, &dropped, limit)?;
+    prune_links_if_needed(graph, source.rowid, level, limit)
 }
 
 fn stored_vector<'a>(
@@ -250,7 +287,8 @@ fn prune_links_if_needed(
         PRUNE_EARLY_RETURNS.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    links.sort_by(|a, b| a.1.total_cmp(&b.1));
+    graph.remember(rowid, level, &links);
+    sort_links(rowid, &mut links);
     let rowids: Vec<i64> = links.iter().map(|(rowid, _)| *rowid).collect();
     let nodes = storage::fetch_nodes(graph.db, graph.tables, &rowids, graph.stmt_cache)?;
     #[cfg(feature = "timing")]
@@ -265,13 +303,22 @@ fn prune_links_if_needed(
 
     #[cfg(feature = "timing")]
     let t = Instant::now();
-    storage::delete_edges_batch(graph.db, graph.tables, rowid, level, &dropped)?;
+    let rowids: Vec<i64> = dropped.iter().map(|link| link.to).collect();
+    storage::delete_edges_batch(graph.db, graph.tables, rowid, level, &rowids)?;
     #[cfg(feature = "timing")]
     PRUNE_DELETE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Ok(())
+    hand_over(graph, level, &dropped, max_connections)
 }
 
-/// The links that the node `rowid` with too many of them gives up. `links` has the closest one first.
+/// A link that a node gives up.
+struct Dropped {
+    to: i64,
+    distance: f32,
+    /// The node that has to have the link instead
+    heir: Option<i64>,
+}
+
+/// The links that the node `rowid` with too many of them gives up. `links` is in the order of [`sort_links`].
 ///
 /// A link stays if its vector is closer to the node than to every link that stays before it. One that is not can be
 /// reached through that other link. This keeps links in all directions, and the closest one always. Links to nodes that
@@ -282,43 +329,98 @@ fn links_to_drop(
     nodes: &[storage::HnswNode],
     max_connections: usize,
     metadata: &HnswMetadata,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<Dropped>> {
     let vectors: HashMap<i64, VectorRef> = nodes
         .iter()
         .map(|node| Ok((node.rowid, stored_vector(node, metadata)?)))
         .collect::<Result<_>>()?;
-    let mut kept: Vec<(i64, &VectorRef)> = Vec::with_capacity(max_connections);
+    let mut kept: Vec<(i64, &VectorRef)> = Vec::with_capacity(max_connections.min(links.len()));
     let mut dropped = Vec::with_capacity(links.len());
-    for &(link, distance) in links {
-        match vectors.get(&link) {
-            Some(vector)
-                if kept.len() < max_connections
-                    && !is_covered(vector, (distance, rowid), &kept, metadata)? =>
-            {
-                kept.push((link, vector));
+    for &(to, distance) in links {
+        let mut heir = None;
+        if let Some(vector) = vectors.get(&to)
+            && kept.len() < max_connections
+        {
+            match cover(to, vector, (distance, rowid), &kept, metadata)? {
+                Cover::None => {
+                    kept.push((to, vector));
+                    continue;
+                }
+                Cover::Closer => {}
+                Cover::Tie(other) => heir = Some(other),
             }
-            _ => dropped.push(link),
         }
+        dropped.push(Dropped { to, distance, heir });
     }
     Ok(dropped)
 }
 
-/// Whether one of `others` is closer to a vector than the node is, given as its distance and rowid.
-///
-/// The lower rowid wins a tie. Two nodes at the same distance would otherwise both leave the link to the other one.
-fn is_covered(
+/// Whether a vector can be reached through another link of a node.
+enum Cover {
+    None,
+    Closer,
+    /// This one is as close as the node
+    Tie(i64),
+}
+
+/// Which of `others` covers a vector for the node, given as its distance and rowid.
+fn cover(
+    to: i64,
     vector: &VectorRef,
     node: (f32, i64),
     others: &[(i64, &VectorRef)],
     metadata: &HnswMetadata,
-) -> Result<bool> {
+) -> Result<Cover> {
     let metric = metadata.internal_distance_metric();
-    for (rowid, other) in others {
-        if (distance::distance(vector, *other, metric)?, *rowid) < node {
-            return Ok(true);
+    let own = link_order(node.0, node.1, to);
+    let mut found = Cover::None;
+    for &(other, other_vector) in others {
+        let distance = distance::distance(vector, other_vector, metric)?;
+        if distance < node.0 {
+            return Ok(Cover::Closer);
+        }
+        if link_order(distance, other, to) < own {
+            found = Cover::Tie(other);
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// Give links to the nodes that have to have them instead.
+///
+/// A search that comes near goes on from a node to closer ones, so a link that a closer node covers is not missed. With
+/// many identical vectors there is no closer one, and all of them could leave the link to each other. This ends: the link
+/// comes earlier in the order each time.
+fn hand_over(graph: &Graph, level: i32, dropped: &[Dropped], max_connections: usize) -> Result<()> {
+    for link in dropped {
+        let Some(heir) = link.heir else { continue };
+        let links =
+            storage::fetch_neighbors_with_distances(graph.db, graph.tables, heir, level, None)?;
+        if links.iter().any(|(to, _)| *to == link.to) {
+            continue;
+        }
+        graph.remember(heir, level, &links);
+        let edge = (heir, link.to, level, link.distance);
+        storage::insert_edges_batch(graph.db, graph.tables, &[edge])?;
+        prune_links_if_needed(graph, heir, level, max_connections)?;
+    }
+    Ok(())
+}
+
+/// Shorter links come first. Of links with the same length, those between rowids with the most leading bits in common.
+///
+/// Both ends of a link agree on this order. It links any number of
+/// identical vectors with about one link per binary digit of it, which leaves room for links to others.
+fn link_order(distance: f32, a: i64, b: i64) -> (f32, u64) {
+    (distance, (a ^ b) as u64)
+}
+
+fn sort_links(rowid: i64, links: &mut [(i64, f32)]) {
+    links.sort_by(|a, b| {
+        let order = |link: &(i64, f32)| link_order(link.1, rowid, link.0);
+        let ((a, a_bits), (b, b_bits)) = (order(a), order(b));
+        a.total_cmp(&b).then(a_bits.cmp(&b_bits))
+    });
 }
 
 /// Insert a vector into the HNSW index
@@ -350,7 +452,7 @@ pub fn insert_hnsw(
         return Ok(());
     }
     let vector = index_vector(metadata, vector)?;
-    insert_index_vector(db, metadata, tables, rowid, &vector, stmt_cache)
+    insert_index_vector(db, metadata, tables, rowid, &vector, stmt_cache, None)
 }
 
 /// Whether a vector has a distance to others. One with a NaN or infinite value has none: in the graph it would be as far
@@ -388,6 +490,7 @@ pub(crate) fn insert_index_vector(
     rowid: i64,
     vector: &Vector,
     stmt_cache: Option<&HnswStmtCache>,
+    old_links: Option<&RefCell<OldLinks>>,
 ) -> Result<()> {
     // Refresh entry point from database (multi-connection safety)
     // This ensures we have the current entry point for HNSW traversal
@@ -447,6 +550,7 @@ pub(crate) fn insert_index_vector(
         metadata,
         tables,
         stmt_cache,
+        old_links,
     };
 
     // Traverse from top level down to insertion level + 1 (greedy search with ef=1)
@@ -573,6 +677,10 @@ mod tests {
         }
     }
 
+    fn rowids(dropped: Vec<Dropped>) -> Vec<i64> {
+        dropped.into_iter().map(|link| link.to).collect()
+    }
+
     /// Higher than the rowids of its links
     const NODE: i64 = 100;
 
@@ -591,7 +699,7 @@ mod tests {
             .zip(places)
             .map(|(rowid, [x, y])| (rowid, x.hypot(*y)))
             .collect();
-        links_to_drop(NODE, &links, &nodes, max_connections, &metadata).unwrap()
+        rowids(links_to_drop(NODE, &links, &nodes, max_connections, &metadata).unwrap())
     }
 
     #[test]
@@ -628,17 +736,21 @@ mod tests {
             node(3, [1.0, 0.0]),
         ];
         let dropped = |rowid, other| {
-            links_to_drop(rowid, &[(other, 0.0), (3, 1.0)], &nodes, 2, &metadata).unwrap()
+            links_to_drop(rowid, &[(other, 0.0), (3, 1.0)], &nodes, 2, &metadata)
+                .unwrap()
+                .iter()
+                .map(|link| (link.to, link.heir))
+                .collect::<Vec<_>>()
         };
-        assert!(dropped(1, 2).is_empty());
-        assert_eq!(dropped(2, 1), [3]);
+        assert_eq!(dropped(1, 2), [(3, Some(2))]);
+        assert!(dropped(2, 1).is_empty());
     }
 
     #[test]
     fn test_prune_drops_links_to_missing_nodes() {
         let metadata = HnswMetadata::new(2, VectorType::Float32, DistanceMetric::L2);
         assert_eq!(
-            links_to_drop(NODE, &[(7, 1.0)], &[], 3, &metadata).unwrap(),
+            rowids(links_to_drop(NODE, &[(7, 1.0)], &[], 3, &metadata).unwrap()),
             [7]
         );
     }

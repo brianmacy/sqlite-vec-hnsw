@@ -18,10 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Searches of an index find rows that they missed. When a row had too many links the index kept the closest ones only,
-  which cut groups of similar vectors off: on 20,000 embeddings of real names, a search found 90 to 94% of the 10 nearest
-  rows, and for some queries none. It now finds 99%. Inserts can take somewhat longer, and deleting a row up to twice as
-  long. **Run `vec_rebuild_hnsw` on existing indexes:** the links they lost do not come back by themselves.
-- Deleting rows, or changing their vectors, no longer cuts others off from searches.
+  which cut groups of similar vectors off: on 20,000 embeddings of real names, a search found 90 to 95% of the 10 nearest
+  rows, and for some queries none. It now finds 99%. **Run `vec_rebuild_hnsw` on existing indexes:** the links they lost
+  do not come back by themselves.
+- Deleting rows, or changing their vectors, could cut others off from searches. The rows around one that goes are now
+  linked to each other. This makes a delete two to three times as slow.
+- Many identical vectors could cut other rows off from searches.
+- An `INSERT` that failed in a transaction, on a table with several indexes, could take links from other rows.
 - A write that fails says so and changes nothing. `UPDATE` and `DELETE` reported success when the index could not be
   changed, or when they were interrupted, and an `INSERT` inside a transaction could leave the row without its place in
   the index.

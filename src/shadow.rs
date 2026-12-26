@@ -86,7 +86,7 @@ pub fn create_missing_index_tables(db: &Connection, tables: &IndexTables) -> Res
 fn create_index_tables_if(db: &Connection, tables: &IndexTables, condition: &str) -> Result<()> {
     let IndexTables { meta, nodes, edges } = tables;
     // The primary key of the edges is also their storage order, so that the links of a node are together. The distance
-    // saves reading vectors when links are pruned.
+    // saves computing it again when links are pruned.
     db.execute_batch(&format!(
         "CREATE TABLE {condition} {meta} (\
          id INTEGER PRIMARY KEY CHECK (id = 1), \

@@ -328,7 +328,7 @@ pub fn insert_edge(
 
 /// Insert multiple edges in a single batch operation
 /// Uses multi-row INSERT for efficiency: INSERT INTO edges VALUES (?,?,?,?),(?,?,?,?),...
-/// Now includes distance for O(1) prune operations
+/// With the distance, so that pruning does not compute it again
 pub fn insert_edges_batch(db: &Connection, tables: &IndexTables, edges: &[Edge]) -> Result<()> {
     if edges.is_empty() {
         return Ok(());
@@ -653,6 +653,28 @@ pub(crate) fn fetch_edges(db: &Connection, tables: &IndexTables, rowid: i64) -> 
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
     Ok(edges.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Give a node these links on a level, instead of the ones it has.
+pub(crate) fn replace_links(
+    db: &Connection,
+    tables: &IndexTables,
+    rowid: i64,
+    level: i32,
+    links: &[(i64, f32)],
+) -> Result<()> {
+    db.execute(
+        &format!(
+            "DELETE FROM {} WHERE from_rowid = ? AND level = ?",
+            tables.edges
+        ),
+        [rowid, level as i64],
+    )?;
+    let edges: Vec<Edge> = links
+        .iter()
+        .map(|&(to, distance)| (rowid, to, level, distance))
+        .collect();
+    insert_edges_batch(db, tables, &edges)
 }
 
 /// Take a row out of an index: its node, all links from and to it, and its place as the row where searches start.

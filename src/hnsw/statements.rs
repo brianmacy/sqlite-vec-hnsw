@@ -16,7 +16,7 @@ pub(crate) const NODES_PER_BATCH: usize = 64;
 pub struct HnswStmtCache {
     pub get_node_data: *mut ffi::sqlite3_stmt,
     pub get_edges: *mut ffi::sqlite3_stmt,
-    /// Fetches edges WITH stored distances for O(1) prune operations
+    /// Fetches edges with their stored distances, so that pruning does not compute them again
     pub get_edges_with_dist: *mut ffi::sqlite3_stmt,
     pub insert_node: *mut ffi::sqlite3_stmt,
     pub update_meta: *mut ffi::sqlite3_stmt,
