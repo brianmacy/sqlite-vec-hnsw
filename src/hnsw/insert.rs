@@ -3,12 +3,14 @@
 //! Implements the page-cache based insert algorithm that persists nodes and edges
 //! to shadow tables while maintaining HNSW graph invariants.
 
+use crate::distance;
 use crate::error::Result;
 use crate::hnsw::statements::HnswStmtCache;
 use crate::hnsw::{HnswMetadata, search, storage};
 use crate::sql_name::IndexTables;
-use crate::vector::{IndexQuantization, Vector, VectorType};
+use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
 use rusqlite::Connection;
+use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "timing")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "timing")]
@@ -28,8 +30,6 @@ static PRUNE_FETCH_TIME: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "timing")]
 static PRUNE_DELETE_TIME: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "timing")]
-static PRUNE_REINSERT_TIME: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "timing")]
 static METADATA_TIME: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "timing")]
 static PRUNE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -39,18 +39,11 @@ static PRUNE_EARLY_RETURNS: AtomicU64 = AtomicU64::new(0);
 static PRUNE_ACTUAL_PRUNES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "timing")]
 static PRUNE_EDGES_DELETED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "timing")]
-static PRUNE_EDGES_REINSERTED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "timing")]
-static SMART_CONNECT_SKIPPED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "timing")]
-static SMART_CONNECT_ALLOWED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "timing")]
 pub fn print_timing_stats() {
     let prune_actual = PRUNE_ACTUAL_PRUNES.load(Ordering::Relaxed);
     let edges_deleted = PRUNE_EDGES_DELETED.load(Ordering::Relaxed);
-    let edges_reinserted = PRUNE_EDGES_REINSERTED.load(Ordering::Relaxed);
 
     eprintln!("\n=== INSERT TIMING BREAKDOWN ===");
     eprintln!(
@@ -76,7 +69,6 @@ pub fn print_timing_stats() {
     );
     eprintln!("    - actual:   {} prunes", prune_actual);
     eprintln!("    - deleted:  {} edges total", edges_deleted);
-    eprintln!("    - reinsert: {} edges total", edges_reinserted);
     if prune_actual > 0 {
         eprintln!(
             "    - avg edges/prune: {:.1}",
@@ -92,17 +84,8 @@ pub fn print_timing_stats() {
         PRUNE_DELETE_TIME.load(Ordering::Relaxed) / 1000
     );
     eprintln!(
-        "    - reinsert: {}ms",
-        PRUNE_REINSERT_TIME.load(Ordering::Relaxed) / 1000
-    );
-    eprintln!(
         "  metadata:     {}ms",
         METADATA_TIME.load(Ordering::Relaxed) / 1000
-    );
-    eprintln!(
-        "  smart_connect: {} skipped, {} allowed",
-        SMART_CONNECT_SKIPPED.load(Ordering::Relaxed),
-        SMART_CONNECT_ALLOWED.load(Ordering::Relaxed)
     );
 }
 
@@ -138,99 +121,204 @@ fn generate_level(metadata: &HnswMetadata) -> i32 {
     level.min(metadata.params.max_level - 1).max(0)
 }
 
-/// Prune neighbor's connections if they exceed max_connections
-///
-/// Uses stored edge distances for O(1) prune operations. Since distances are symmetric
-/// (for L2/cosine), the stored distance in each edge is correct for pruning decisions.
-#[allow(clippy::too_many_arguments)]
-fn prune_neighbor_if_needed(
+/// An index, for changes to its links.
+struct Graph<'a> {
+    db: &'a Connection,
+    metadata: &'a HnswMetadata,
+    tables: &'a IndexTables,
+    stmt_cache: Option<&'a HnswStmtCache>,
+}
+
+/// Most links of a node on a level.
+fn max_connections(metadata: &HnswMetadata, level: i32) -> usize {
+    let most = if level == 0 {
+        metadata.params.max_m0
+    } else {
+        metadata.params.m
+    };
+    most as usize
+}
+
+/// Take a node out of the index, and link the nodes that had a link to it to the ones it had links to. Without that,
+/// removing many nodes would cut others off.
+pub(crate) fn remove_index_vector(
     db: &Connection,
+    metadata: &HnswMetadata,
     tables: &IndexTables,
-    neighbor_rowid: i64,
-    _new_node_rowid: i64,
-    _new_edge_dist: f32,
+    rowid: i64,
+) -> Result<()> {
+    let links = storage::fetch_edges(db, tables, rowid)?;
+    storage::remove_node(db, tables, rowid)?;
+    let graph = Graph {
+        db,
+        metadata,
+        tables,
+        stmt_cache: None,
+    };
+    let levels: BTreeSet<i32> = links.iter().map(|(_, _, level, _)| *level).collect();
+    for level in levels {
+        let on_level = |other: fn(&storage::Edge) -> i64| -> Vec<i64> {
+            links
+                .iter()
+                .filter(|link| link.2 == level)
+                .map(other)
+                .filter(|&other| other != rowid)
+                .collect()
+        };
+        reconnect(
+            &graph,
+            level,
+            &on_level(|link| link.0),
+            &on_level(|link| link.1),
+        )?;
+    }
+    Ok(())
+}
+
+/// Link each node of `from` to the best ones of `to`. Damaged vectors are left alone: removing a row has to work in a
+/// damaged index too.
+fn reconnect(graph: &Graph, level: i32, from: &[i64], to: &[i64]) -> Result<()> {
+    let metadata = graph.metadata;
+    let mut nodes = storage::fetch_nodes(graph.db, graph.tables, to, None)?;
+    nodes.retain(|node| stored_vector(node, metadata).is_ok());
+    let limit = max_connections(metadata, level);
+    for source in storage::fetch_nodes(graph.db, graph.tables, from, None)? {
+        let Ok(source_vector) = stored_vector(&source, metadata) else {
+            continue;
+        };
+        let mut links = Vec::with_capacity(nodes.len());
+        for node in nodes.iter().filter(|node| node.rowid != source.rowid) {
+            let vector = stored_vector(node, metadata)?;
+            let metric = metadata.internal_distance_metric();
+            links.push((
+                node.rowid,
+                distance::distance(&source_vector, &vector, metric)?,
+            ));
+        }
+        links.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let dropped = links_to_drop(source.rowid, &links, &nodes, limit, metadata)?;
+        let new: Vec<storage::Edge> = links
+            .into_iter()
+            .filter(|(rowid, _)| !dropped.contains(rowid))
+            .map(|(rowid, distance)| (source.rowid, rowid, level, distance))
+            .collect();
+        storage::insert_edges_batch(graph.db, graph.tables, &new)?;
+        prune_links_if_needed(graph, source.rowid, level, limit)?;
+    }
+    Ok(())
+}
+
+fn stored_vector<'a>(
+    node: &'a storage::HnswNode,
+    metadata: &HnswMetadata,
+) -> Result<VectorRef<'a>> {
+    VectorRef::from_blob(
+        &node.vector,
+        metadata.stored_element_type(),
+        metadata.dimensions as usize,
+    )
+}
+
+/// Drop links of a node that has more than `max_connections`.
+///
+/// Keeping only the closest ones would cut groups of close vectors off from the rest: all their links would stay inside
+/// the group, and searches could no longer get in. See [`links_to_drop`] for the choice.
+fn prune_links_if_needed(
+    graph: &Graph,
+    rowid: i64,
     level: i32,
     max_connections: usize,
-    _metadata: &HnswMetadata,
-    _new_vec: &Vector,
-    stmt_cache: Option<&HnswStmtCache>,
 ) -> Result<()> {
     #[cfg(feature = "timing")]
     PRUNE_CALLS.fetch_add(1, Ordering::Relaxed);
 
-    // Fetch current neighbor edges WITH stored distances (O(1) per edge)
     #[cfg(feature = "timing")]
     let t = Instant::now();
-    // Only use cached statement if it's not null
-    let get_edges_with_dist_stmt = stmt_cache
+    let get_edges_with_dist_stmt = graph
+        .stmt_cache
         .map(|c| c.get_edges_with_dist)
         .filter(|p| !p.is_null());
-    let mut candidates = storage::fetch_neighbors_with_distances(
-        db,
-        tables,
-        neighbor_rowid,
+    let mut links = storage::fetch_neighbors_with_distances(
+        graph.db,
+        graph.tables,
+        rowid,
         level,
         get_edges_with_dist_stmt,
     )?;
-    #[cfg(feature = "timing")]
-    PRUNE_FETCH_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-
-    // Early return if under limit - no pruning needed
-    if candidates.len() <= max_connections {
+    if links.len() <= max_connections {
         #[cfg(feature = "timing")]
         PRUNE_EARLY_RETURNS.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-
+    links.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let rowids: Vec<i64> = links.iter().map(|(rowid, _)| *rowid).collect();
+    let nodes = storage::fetch_nodes(graph.db, graph.tables, &rowids, graph.stmt_cache)?;
     #[cfg(feature = "timing")]
-    PRUNE_ACTUAL_PRUNES.fetch_add(1, Ordering::Relaxed);
+    PRUNE_FETCH_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+    let dropped = links_to_drop(rowid, &links, &nodes, max_connections, graph.metadata)?;
     #[cfg(feature = "timing")]
-    PRUNE_EDGES_DELETED.fetch_add(candidates.len() as u64, Ordering::Relaxed);
+    {
+        PRUNE_ACTUAL_PRUNES.fetch_add(1, Ordering::Relaxed);
+        PRUNE_EDGES_DELETED.fetch_add(dropped.len() as u64, Ordering::Relaxed);
+    }
 
-    // Sort by stored distance (closest first) - distances are already from neighbor's perspective
-    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    // Keep the closest max_connections, delete the rest
-    let edges_to_delete: Vec<i64> = candidates
-        .iter()
-        .skip(max_connections)
-        .map(|(rowid, _)| *rowid)
-        .collect();
-
-    #[cfg(feature = "timing")]
-    PRUNE_EDGES_REINSERTED.fetch_add(max_connections as u64, Ordering::Relaxed);
-
-    // Delete the worst edges
     #[cfg(feature = "timing")]
     let t = Instant::now();
-    if !edges_to_delete.is_empty() {
-        storage::delete_edges_batch(db, tables, neighbor_rowid, level, &edges_to_delete)?;
-    }
+    storage::delete_edges_batch(graph.db, graph.tables, rowid, level, &dropped)?;
     #[cfg(feature = "timing")]
     PRUNE_DELETE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-
     Ok(())
 }
 
-/// Check if a new edge would survive pruning at a neighbor
-/// Currently disabled - always returns true to preserve recall.
+/// The links that the node `rowid` with too many of them gives up. `links` has the closest one first.
 ///
-/// Note: Capacity-based filtering hurts recall significantly because it
-/// prevents connections to important neighbors that happen to be at capacity.
-#[allow(unused_variables)]
-#[allow(clippy::too_many_arguments)]
-fn would_survive_prune(
-    db: &Connection,
-    tables: &IndexTables,
-    neighbor_rowid: i64,
-    _our_distance: f32,
-    level: i32,
+/// A link stays if its vector is closer to the node than to every link that stays before it. One that is not can be
+/// reached through that other link. This keeps links in all directions, and the closest one always. Links to nodes that
+/// do not exist go too.
+fn links_to_drop(
+    rowid: i64,
+    links: &[(i64, f32)],
+    nodes: &[storage::HnswNode],
     max_connections: usize,
-    _metadata: &HnswMetadata,
-    stmt_cache: Option<&HnswStmtCache>,
+    metadata: &HnswMetadata,
+) -> Result<Vec<i64>> {
+    let vectors: HashMap<i64, VectorRef> = nodes
+        .iter()
+        .map(|node| Ok((node.rowid, stored_vector(node, metadata)?)))
+        .collect::<Result<_>>()?;
+    let mut kept: Vec<(i64, &VectorRef)> = Vec::with_capacity(max_connections);
+    let mut dropped = Vec::with_capacity(links.len());
+    for &(link, distance) in links {
+        match vectors.get(&link) {
+            Some(vector)
+                if kept.len() < max_connections
+                    && !is_covered(vector, (distance, rowid), &kept, metadata)? =>
+            {
+                kept.push((link, vector));
+            }
+            _ => dropped.push(link),
+        }
+    }
+    Ok(dropped)
+}
+
+/// Whether one of `others` is closer to a vector than the node is, given as its distance and rowid.
+///
+/// The lower rowid wins a tie. Two nodes at the same distance would otherwise both leave the link to the other one.
+fn is_covered(
+    vector: &VectorRef,
+    node: (f32, i64),
+    others: &[(i64, &VectorRef)],
+    metadata: &HnswMetadata,
 ) -> Result<bool> {
-    // Always connect - prune will handle edge selection correctly
-    Ok(true)
+    let metric = metadata.internal_distance_metric();
+    for (rowid, other) in others {
+        if (distance::distance(vector, *other, metric)?, *rowid) < node {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Insert a vector into the HNSW index
@@ -354,6 +442,13 @@ pub(crate) fn insert_index_vector(
         stmt_cache,
     };
 
+    let graph = Graph {
+        db,
+        metadata,
+        tables,
+        stmt_cache,
+    };
+
     // Traverse from top level down to insertion level + 1 (greedy search with ef=1)
     // This matches C implementation's hnsw_search_layer_query with ef=1
     for lv in (level + 1..=metadata.entry_point_level).rev() {
@@ -382,44 +477,13 @@ pub(crate) fn insert_index_vector(
         SEARCH_LAYER_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         // Determine max connections for this level
-        let max_connections = if lv == 0 {
-            metadata.params.max_m0 as usize
-        } else {
-            metadata.params.m as usize
-        };
+        let max_connections = max_connections(metadata, lv);
 
         // Select M closest neighbors from search results (already sorted by distance)
         // No need to re-fetch vectors - distances are computed during search
-        let candidates: Vec<(i64, f32)> = neighbors.into_iter().take(max_connections).collect();
+        let selected: Vec<(i64, f32)> = neighbors.into_iter().take(max_connections).collect();
 
-        // SMART CONNECT: Filter out neighbors where we'd be immediately pruned
-        // This reduces prune calls significantly
-        let mut selected: Vec<(i64, f32)> = Vec::with_capacity(candidates.len());
-        for (neighbor_rowid, dist) in candidates {
-            // Check if we'd survive pruning at this neighbor
-            let would_survive = would_survive_prune(
-                db,
-                tables,
-                neighbor_rowid,
-                dist,
-                lv,
-                max_connections,
-                metadata,
-                stmt_cache,
-            )?;
-
-            if would_survive {
-                selected.push((neighbor_rowid, dist));
-                #[cfg(feature = "timing")]
-                SMART_CONNECT_ALLOWED.fetch_add(1, Ordering::Relaxed);
-            } else {
-                #[cfg(feature = "timing")]
-                SMART_CONNECT_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        // Batch insert all edges for this level (only for neighbors that would keep us)
-        // Include distance for O(1) prune operations
+        // The distance is stored too, so that pruning does not compute it again
         #[cfg(feature = "timing")]
         let t = Instant::now();
         let mut edges_to_insert: Vec<(i64, i64, i32, f32)> = Vec::with_capacity(selected.len() * 2);
@@ -433,23 +497,10 @@ pub(crate) fn insert_index_vector(
         #[cfg(feature = "timing")]
         INSERT_EDGE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-        // Prune neighbors that may now exceed max_connections
-        // With smart connect, most prune calls should early-return
-        for (neighbor_rowid, _dist) in selected.iter() {
+        for (neighbor_rowid, _) in &selected {
             #[cfg(feature = "timing")]
             let t = Instant::now();
-            prune_neighbor_if_needed(
-                db,
-                tables,
-                *neighbor_rowid,
-                rowid,
-                0.0,
-                lv,
-                max_connections,
-                metadata,
-                vector,
-                stmt_cache,
-            )?;
+            prune_links_if_needed(&graph, *neighbor_rowid, lv, max_connections)?;
             #[cfg(feature = "timing")]
             PRUNE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -522,18 +573,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_prune_edges_keeps_closest() {
-        // Test that simple pruning keeps closest neighbors
-        let mut candidates = vec![(1, 0.5), (2, 0.3), (3, 0.7), (4, 0.2), (5, 0.9)];
-        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        let pruned: Vec<_> = candidates.into_iter().take(3).collect();
+    /// Higher than the rowids of its links
+    const NODE: i64 = 100;
 
-        assert_eq!(pruned.len(), 3);
-        // Should keep the 3 closest: (4, 0.2), (2, 0.3), (1, 0.5)
-        assert_eq!(pruned[0].0, 4);
-        assert_eq!(pruned[1].0, 2);
-        assert_eq!(pruned[2].0, 1);
+    /// Links of the node, at the origin, to nodes at the given places, closest first, and what `links_to_drop` drops of them.
+    fn dropped_of(places: &[[f32; 2]], max_connections: usize) -> Vec<i64> {
+        let metadata = HnswMetadata::new(2, VectorType::Float32, DistanceMetric::L2);
+        let nodes: Vec<storage::HnswNode> = (1..)
+            .zip(places)
+            .map(|(rowid, place)| storage::HnswNode {
+                rowid,
+                level: 0,
+                vector: place.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            })
+            .collect();
+        let links: Vec<(i64, f32)> = (1..)
+            .zip(places)
+            .map(|(rowid, [x, y])| (rowid, x.hypot(*y)))
+            .collect();
+        links_to_drop(NODE, &links, &nodes, max_connections, &metadata).unwrap()
+    }
+
+    #[test]
+    fn test_prune_keeps_the_only_link_to_another_group() {
+        // Three close together, one far away on the other side: the closest ones alone would cut that one off
+        let places = [[1.0, 0.0], [1.1, 0.0], [1.2, 0.0], [-9.0, 0.0]];
+        assert_eq!(dropped_of(&places, 3), [2, 3]);
+    }
+
+    #[test]
+    fn test_prune_keeps_no_more_than_the_limit() {
+        let places = [[1.0, 0.0], [0.0, 1.1], [-1.2, 0.0], [0.0, -1.3]];
+        assert_eq!(dropped_of(&places, 3), [4]);
+        assert!(dropped_of(&places, 4).is_empty());
+    }
+
+    #[test]
+    fn test_prune_keeps_one_of_identical_vectors() {
+        assert_eq!(dropped_of(&[[0.0, 0.0]; 3], 2), [2, 3]);
+    }
+
+    #[test]
+    fn test_prune_ties_leave_one_link() {
+        // Nodes 1 and 2 are as far from node 3, and from each other. One of them has to keep the link to node 3
+        let metadata = HnswMetadata::new(2, VectorType::Float32, DistanceMetric::L2);
+        let node = |rowid, place: [f32; 2]| storage::HnswNode {
+            rowid,
+            level: 0,
+            vector: place.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        };
+        let nodes = [
+            node(1, [0.0, 0.0]),
+            node(2, [0.0, 0.0]),
+            node(3, [1.0, 0.0]),
+        ];
+        let dropped = |rowid, other| {
+            links_to_drop(rowid, &[(other, 0.0), (3, 1.0)], &nodes, 2, &metadata).unwrap()
+        };
+        assert!(dropped(1, 2).is_empty());
+        assert_eq!(dropped(2, 1), [3]);
+    }
+
+    #[test]
+    fn test_prune_drops_links_to_missing_nodes() {
+        let metadata = HnswMetadata::new(2, VectorType::Float32, DistanceMetric::L2);
+        assert_eq!(
+            links_to_drop(NODE, &[(7, 1.0)], &[], 3, &metadata).unwrap(),
+            [7]
+        );
     }
 
     #[test]

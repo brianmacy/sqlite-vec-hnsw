@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Searches of an index find rows that they missed. When a row had too many links the index kept the closest ones only,
+  which cut groups of similar vectors off: on 20,000 embeddings of real names, a search found 90 to 94% of the 10 nearest
+  rows, and for some queries none. It now finds 99%. Inserts can take somewhat longer, and deleting a row up to twice as
+  long. **Run `vec_rebuild_hnsw` on existing indexes:** the links they lost do not come back by themselves.
+- Deleting rows, or changing their vectors, no longer cuts others off from searches.
 - A write that fails says so and changes nothing. `UPDATE` and `DELETE` reported success when the index could not be
   changed, or when they were interrupted, and an `INSERT` inside a transaction could leave the row without its place in
   the index.
@@ -71,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A quoted column name (`"vec" float[3] hnsw()`) works with an HNSW index. It gave a syntax error.
 
 ### Changed
+- `HnswParams::simple_prune` is gone. Nothing read it.
 - `INSERT` of a rowid that exists is an error ("UNIQUE constraint failed"), as for other tables. It replaced the row. Use
   `INSERT OR REPLACE` for that. `INSERT OR IGNORE`, `OR ABORT`, `OR FAIL` and `OR ROLLBACK` do what they say.
 - `vec_distance_l2`, `vec_distance_l1` and `vec_distance_cosine` return Infinity when a vector holds a NaN or infinite

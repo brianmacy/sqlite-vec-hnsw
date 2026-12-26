@@ -9,6 +9,7 @@
 
 use crate::connection_ext::step_error;
 use crate::error::{Error, Result, is_missing_table};
+use crate::hnsw::statements::{HnswStmtCache, NODES_PER_BATCH};
 use crate::sql_name::IndexTables;
 use crate::vtab::StmtHandleGuard;
 use rusqlite::{Connection, OptionalExtension, ffi};
@@ -358,6 +359,36 @@ pub fn insert_edges_batch(db: &Connection, tables: &IndexTables, edges: &[Edge])
     }
 
     Ok(())
+}
+
+/// Fetch nodes with the prepared statements if there are any. Nodes that do not exist are left out.
+pub(crate) fn fetch_nodes(
+    db: &Connection,
+    tables: &IndexTables,
+    rowids: &[i64],
+    stmt_cache: Option<&HnswStmtCache>,
+) -> Result<Vec<HnswNode>> {
+    // One by one is cheaper for a few: the batch statement binds all of its parameters
+    const MOST_ONE_BY_ONE: usize = 4;
+    if rowids.len() <= MOST_ONE_BY_ONE {
+        let stmt = stmt_cache.map(|c| c.get_node_data);
+        return rowids
+            .iter()
+            .filter_map(|&rowid| fetch_node_data(db, tables, rowid, stmt).transpose())
+            .collect();
+    }
+    let Some(stmt) = stmt_cache
+        .map(|c| c.batch_fetch_nodes)
+        .filter(|s| !s.is_null())
+    else {
+        return fetch_nodes_batch(db, tables, rowids);
+    };
+    let mut nodes = Vec::with_capacity(rowids.len());
+    for chunk in rowids.chunks(NODES_PER_BATCH) {
+        // SAFETY: the cache keeps the statement alive, and it has NODES_PER_BATCH parameters
+        nodes.extend(unsafe { fetch_nodes_batch_cached(stmt, NODES_PER_BATCH, chunk)? });
+    }
+    Ok(nodes)
 }
 
 /// Fetch multiple nodes in a single batch operation

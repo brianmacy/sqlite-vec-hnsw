@@ -7,7 +7,7 @@ use crate::distance;
 use crate::error::{Error, Result};
 use crate::hnsw::HnswMetadata;
 use crate::hnsw::insert::index_vector;
-use crate::hnsw::statements::{HnswStmtCache, NODES_PER_BATCH};
+use crate::hnsw::statements::HnswStmtCache;
 use crate::hnsw::storage;
 use crate::sql_name::IndexTables;
 use crate::vector::{Vector, VectorRef};
@@ -430,40 +430,8 @@ pub fn search_layer(
             };
         }
 
-        // BATCH FETCH: Get ONLY unvisited neighbor nodes
-        // Optimization: For small batches (1-4 items = 98% of cases), use individual fetches
-        // to avoid binding 60+ unused parameters in the 64-placeholder batch statement.
-        // This saves ~64 FFI calls per small batch.
-        let neighbor_nodes = if unvisited_neighbors.len() <= 4 {
-            // Small batch: individual fetches are faster (fewer FFI calls)
-            let cached_node_stmt = ctx.stmt_cache.map(|c| c.get_node_data);
-            let mut nodes = Vec::with_capacity(unvisited_neighbors.len());
-            for &rowid in &unvisited_neighbors {
-                if let Some(node) =
-                    storage::fetch_node_data(ctx.db, ctx.tables, rowid, cached_node_stmt)?
-                {
-                    nodes.push(node);
-                }
-            }
-            nodes
-        } else if let Some(stmt) = ctx
-            .stmt_cache
-            .map(|c| c.batch_fetch_nodes)
-            .filter(|s| !s.is_null())
-        {
-            // Large batch: use cached prepared statement with 64 placeholders
-            let mut all_nodes = Vec::with_capacity(unvisited_neighbors.len());
-            for chunk in unvisited_neighbors.chunks(NODES_PER_BATCH) {
-                unsafe {
-                    let nodes = storage::fetch_nodes_batch_cached(stmt, NODES_PER_BATCH, chunk)?;
-                    all_nodes.extend(nodes);
-                }
-            }
-            all_nodes
-        } else {
-            // Slow path: dynamic SQL (fallback for tests without cache)
-            storage::fetch_nodes_batch(ctx.db, ctx.tables, &unvisited_neighbors)?
-        };
+        let neighbor_nodes =
+            storage::fetch_nodes(ctx.db, ctx.tables, &unvisited_neighbors, ctx.stmt_cache)?;
 
         for neighbor_node in neighbor_nodes {
             // Zero-copy: use VectorRef instead of Vector to avoid allocation

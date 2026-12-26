@@ -403,7 +403,7 @@ CREATE VIRTUAL TABLE t USING vec0(v float[768], type=hnsw)
 
 | Issue | Status | Notes |
 |-------|--------|-------|
-| RNG heuristic pruning | ✅ **DONE** | Storage bloat reduced from 27% to 7% |
+| RNG heuristic pruning | ✅ **DONE** | Storage bloat reduced from 27% to 7%. Lost again in commit 8f94969, restored later: see the changelog |
 | Prepared statement cache | ❌ Required | Still 6-7x slower performance |
 | Syntax compatibility | ❌ Required | Parse `hnsw(M=32, ef=400)` in CREATE TABLE |
 | Schema compatibility | ✅ Done | All shadow tables match |

@@ -405,15 +405,23 @@ impl Index {
     /// Make a change for a row, whatever the index holds about it now.
     pub fn apply(&mut self, db: &Connection, rowid: i64, change: &mut IndexChange) -> Result<()> {
         match change {
-            IndexChange::Remove => storage::remove_node(db, &self.tables, rowid),
+            IndexChange::Remove => self.remove(db, rowid),
             IndexChange::Put { settings, vector } => {
                 // Adding it again would only cost time, and could move it to another level
                 if storage::has_node(db, &self.tables, rowid, vector.as_bytes())? {
                     return Ok(());
                 }
-                storage::remove_node(db, &self.tables, rowid)?;
+                self.remove(db, rowid)?;
                 self.put(db, rowid, settings, vector)
             }
+        }
+    }
+
+    /// Take a row out, whether the index has it or not.
+    fn remove(&self, db: &Connection, rowid: i64) -> Result<()> {
+        match HnswMetadata::load_unchecked(db, &self.tables)? {
+            Some(settings) => insert::remove_index_vector(db, &settings, &self.tables, rowid),
+            None => storage::remove_node(db, &self.tables, rowid),
         }
     }
 
