@@ -7,13 +7,16 @@ pub mod connection_ext;
 pub mod distance;
 pub mod error;
 pub mod hnsw;
+mod rebuild;
 pub mod shadow;
 pub mod sql_functions;
 mod sql_name;
 pub mod vector;
+mod vector_column;
 pub mod vtab;
 
 pub use error::{Error, Result};
+pub use sql_name::IndexTables;
 pub use vector::{Vector, VectorType};
 pub use vtab::StmtHandleGuard;
 

@@ -4,7 +4,9 @@
 //! to shadow tables while maintaining HNSW graph invariants.
 
 use crate::error::Result;
+use crate::hnsw::statements::HnswStmtCache;
 use crate::hnsw::{HnswMetadata, search, storage};
+use crate::sql_name::IndexTables;
 use crate::vector::{IndexQuantization, Vector, VectorType};
 use rusqlite::Connection;
 #[cfg(feature = "timing")]
@@ -143,8 +145,7 @@ fn generate_level(metadata: &HnswMetadata) -> i32 {
 #[allow(clippy::too_many_arguments)]
 fn prune_neighbor_if_needed(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     neighbor_rowid: i64,
     _new_node_rowid: i64,
     _new_edge_dist: f32,
@@ -153,8 +154,6 @@ fn prune_neighbor_if_needed(
     _metadata: &HnswMetadata,
     _new_vec: &Vector,
     stmt_cache: Option<&HnswStmtCache>,
-    _get_edges_stmt: Option<*mut rusqlite::ffi::sqlite3_stmt>,
-    _insert_edge_stmt: Option<*mut rusqlite::ffi::sqlite3_stmt>,
 ) -> Result<()> {
     #[cfg(feature = "timing")]
     PRUNE_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -168,8 +167,7 @@ fn prune_neighbor_if_needed(
         .filter(|p| !p.is_null());
     let mut candidates = storage::fetch_neighbors_with_distances(
         db,
-        table_name,
-        column_name,
+        tables,
         neighbor_rowid,
         level,
         get_edges_with_dist_stmt,
@@ -206,14 +204,7 @@ fn prune_neighbor_if_needed(
     #[cfg(feature = "timing")]
     let t = Instant::now();
     if !edges_to_delete.is_empty() {
-        storage::delete_edges_batch(
-            db,
-            table_name,
-            column_name,
-            neighbor_rowid,
-            level,
-            &edges_to_delete,
-        )?;
+        storage::delete_edges_batch(db, tables, neighbor_rowid, level, &edges_to_delete)?;
     }
     #[cfg(feature = "timing")]
     PRUNE_DELETE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -230,8 +221,7 @@ fn prune_neighbor_if_needed(
 #[allow(clippy::too_many_arguments)]
 fn would_survive_prune(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     neighbor_rowid: i64,
     _our_distance: f32,
     level: i32,
@@ -243,29 +233,14 @@ fn would_survive_prune(
     Ok(true)
 }
 
-/// Cached prepared statements for HNSW operations
-pub struct HnswStmtCache {
-    pub get_node_data: *mut rusqlite::ffi::sqlite3_stmt,
-    pub get_edges: *mut rusqlite::ffi::sqlite3_stmt,
-    /// Fetches edges WITH stored distances for O(1) prune operations
-    pub get_edges_with_dist: *mut rusqlite::ffi::sqlite3_stmt,
-    pub insert_node: *mut rusqlite::ffi::sqlite3_stmt,
-    pub insert_edge: *mut rusqlite::ffi::sqlite3_stmt,
-    pub delete_edges_from: *mut rusqlite::ffi::sqlite3_stmt,
-    pub update_meta: *mut rusqlite::ffi::sqlite3_stmt,
-    /// Single batch fetch statement with 64 placeholders (pad unused with -1)
-    pub batch_fetch_nodes: *mut rusqlite::ffi::sqlite3_stmt,
-}
-
 /// Insert a vector into the HNSW index
 ///
 /// # Arguments
 /// * `db` - Database connection
 /// * `metadata` - HNSW index metadata (will be updated)
-/// * `table_name` - Virtual table name
-/// * `column_name` - Vector column name
+/// * `tables` - Tables of the index
 /// * `rowid` - Rowid for the new vector
-/// * `vector` - Vector data as bytes
+/// * `vector` - Vector data as bytes. Nothing is inserted when a value is NaN or infinite: it has no distance to others.
 ///
 /// # Algorithm
 /// 1. Generate random level for new node
@@ -275,14 +250,55 @@ pub struct HnswStmtCache {
 /// 5. Create bidirectional edges
 /// 6. Prune edges to maintain M connections
 /// 7. Update entry point if new node has higher level
-#[allow(clippy::collapsible_if)]
 pub fn insert_hnsw(
     db: &Connection,
     metadata: &mut HnswMetadata,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     rowid: i64,
     vector: &[u8],
+    stmt_cache: Option<&HnswStmtCache>,
+) -> Result<()> {
+    if !belongs_in_index(metadata, vector) {
+        return Ok(());
+    }
+    let vector = index_vector(metadata, vector)?;
+    insert_index_vector(db, metadata, tables, rowid, &vector, stmt_cache)
+}
+
+/// Whether a vector has a distance to others. One with a NaN or infinite value has none: in the graph it would be as far
+/// from everything as from its neighbors, and searches would not get past it.
+pub(crate) fn belongs_in_index(metadata: &HnswMetadata, vector: &[u8]) -> bool {
+    let (values, _) = vector.as_chunks::<4>();
+    metadata.element_type != VectorType::Float32
+        || values
+            .iter()
+            .all(|&value| f32::from_ne_bytes(value).is_finite())
+}
+
+/// The form of a vector that the index stores and compares: normalized for the cosine distance, then quantized if the
+/// index is.
+pub(crate) fn index_vector(metadata: &HnswMetadata, vector: &[u8]) -> Result<Vector> {
+    let mut vector =
+        Vector::from_blob(vector, metadata.element_type, metadata.dimensions as usize)?;
+    if metadata.element_type == VectorType::Float32 {
+        // Allows L2 distances inside, which are cheaper
+        if metadata.normalize_vectors {
+            vector = vector.normalize()?;
+        }
+        if metadata.index_quantization == IndexQuantization::Int8 {
+            vector = vector.quantize_int8_for_index()?;
+        }
+    }
+    Ok(vector)
+}
+
+/// Insert what [`index_vector`] made.
+pub(crate) fn insert_index_vector(
+    db: &Connection,
+    metadata: &mut HnswMetadata,
+    tables: &IndexTables,
+    rowid: i64,
+    vector: &Vector,
     stmt_cache: Option<&HnswStmtCache>,
 ) -> Result<()> {
     // Refresh entry point from database (multi-connection safety)
@@ -290,51 +306,26 @@ pub fn insert_hnsw(
     // SQLite's transaction locking ensures consistency within our operation
     #[cfg(feature = "timing")]
     let t = Instant::now();
-    metadata.refresh_entry_point(db, table_name, column_name)?;
+    metadata.refresh_entry_point(db, tables)?;
     #[cfg(feature = "timing")]
     VALIDATE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 
     // Generate level for new node
     let level = generate_level(metadata);
 
-    // Normalize vector if using Cosine distance (enables L2 internal for better performance)
-    let normalized_vector: Option<Vec<u8>>;
-    let vector = if metadata.normalize_vectors && metadata.element_type == VectorType::Float32 {
-        let float_vec =
-            Vector::from_blob(vector, VectorType::Float32, metadata.dimensions as usize)?;
-        let normalized = float_vec.normalize()?;
-        normalized_vector = Some(normalized.as_bytes().to_vec());
-        normalized_vector.as_ref().unwrap().as_slice()
-    } else {
-        vector
-    };
-
-    // Quantize vector for HNSW index storage if configured
-    let index_vector: std::borrow::Cow<'_, [u8]> = match metadata.index_quantization {
-        IndexQuantization::Int8 if metadata.element_type == VectorType::Float32 => {
-            // Parse float32 vector and quantize to int8
-            let float_vec =
-                Vector::from_blob(vector, VectorType::Float32, metadata.dimensions as usize)?;
-            let quantized = float_vec.quantize_int8_for_index()?;
-            std::borrow::Cow::Owned(quantized.as_bytes().to_vec())
-        }
-        _ => std::borrow::Cow::Borrowed(vector),
-    };
-
     // Insert node into shadow table (possibly quantized)
     let insert_node_stmt = stmt_cache.map(|c| c.insert_node);
     storage::insert_node(
         db,
-        table_name,
-        column_name,
+        tables,
         rowid,
         level,
-        &index_vector,
+        vector.as_bytes(),
         insert_node_stmt,
     )?;
 
     // Handle first node case
-    if metadata.entry_point_rowid == -1 {
+    if metadata.is_empty() {
         metadata.entry_point_rowid = rowid;
         metadata.entry_point_level = level;
         metadata.num_nodes = 1;
@@ -346,49 +337,21 @@ pub fn insert_hnsw(
                 metadata.save_dynamic_to_db_cached(cache.update_meta, true)?;
             }
         } else {
-            metadata.save_dynamic_to_db(db, table_name, column_name)?;
+            metadata.save_dynamic_to_db(db, tables)?;
         }
         return Ok(());
     }
 
-    // Parse and optionally quantize vector for distance calculations during HNSW search
-    // The search vector must match the stored node vector type (may be quantized)
-    let new_vec = match metadata.index_quantization {
-        IndexQuantization::Int8 if metadata.element_type == VectorType::Float32 => {
-            // Parse as float32, then quantize to int8 to match stored vectors
-            let float_vec =
-                Vector::from_blob(vector, VectorType::Float32, metadata.dimensions as usize)?;
-            float_vec.quantize_int8_for_index()?
-        }
-        _ => {
-            // No quantization - use as-is
-            Vector::from_blob(vector, metadata.element_type, metadata.dimensions as usize)?
-        }
-    };
-
     // Find insertion points by searching from entry point down
     let mut current_nearest = metadata.entry_point_rowid;
-
-    // Create search statement cache for all search operations
-    let search_stmt_cache = stmt_cache.map(|c| search::SearchStmtCache {
-        get_node_data: Some(c.get_node_data),
-        get_edges: Some(c.get_edges),
-        batch_fetch_nodes: if c.batch_fetch_nodes.is_null() {
-            None
-        } else {
-            Some(c.batch_fetch_nodes)
-        },
-    });
-    let search_stmt_cache_ref = search_stmt_cache.as_ref();
 
     // Create search context for all search operations
     let ctx = search::SearchContext {
         db,
         metadata,
-        table_name,
-        column_name,
-        query_vec: &new_vec,
-        stmt_cache: search_stmt_cache_ref,
+        tables,
+        query_vec: vector,
+        stmt_cache,
     };
 
     // Traverse from top level down to insertion level + 1 (greedy search with ef=1)
@@ -436,8 +399,7 @@ pub fn insert_hnsw(
             // Check if we'd survive pruning at this neighbor
             let would_survive = would_survive_prune(
                 db,
-                table_name,
-                column_name,
+                tables,
                 neighbor_rowid,
                 dist,
                 lv,
@@ -467,31 +429,26 @@ pub fn insert_hnsw(
             // Edge: neighbor -> new_node (distance is symmetric for L2/cosine)
             edges_to_insert.push((*neighbor_rowid, rowid, lv, *dist));
         }
-        storage::insert_edges_batch(db, table_name, column_name, &edges_to_insert)?;
+        storage::insert_edges_batch(db, tables, &edges_to_insert)?;
         #[cfg(feature = "timing")]
         INSERT_EDGE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         // Prune neighbors that may now exceed max_connections
         // With smart connect, most prune calls should early-return
-        let get_edges_stmt = stmt_cache.map(|c| c.get_edges);
-        let insert_edge_stmt = stmt_cache.map(|c| c.insert_edge);
         for (neighbor_rowid, _dist) in selected.iter() {
             #[cfg(feature = "timing")]
             let t = Instant::now();
             prune_neighbor_if_needed(
                 db,
-                table_name,
-                column_name,
+                tables,
                 *neighbor_rowid,
                 rowid,
                 0.0,
                 lv,
                 max_connections,
                 metadata,
-                &new_vec,
+                vector,
                 stmt_cache,
-                get_edges_stmt,
-                insert_edge_stmt,
             )?;
             #[cfg(feature = "timing")]
             PRUNE_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -523,7 +480,7 @@ pub fn insert_hnsw(
         }
     } else {
         // Fallback: slower path for tests without cache
-        metadata.save_dynamic_to_db(db, table_name, column_name)?;
+        metadata.save_dynamic_to_db(db, tables)?;
     }
     #[cfg(feature = "timing")]
     METADATA_TIME.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -536,6 +493,10 @@ mod tests {
     use super::*;
     use crate::distance::DistanceMetric;
     use crate::shadow;
+
+    fn test_index() -> IndexTables {
+        IndexTables::new("main", "test_table", "embedding")
+    }
     use crate::vector::VectorType;
 
     #[test]
@@ -578,22 +539,13 @@ mod tests {
     #[test]
     fn test_insert_first_node() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let mut metadata = HnswMetadata::new(3, VectorType::Float32, DistanceMetric::L2);
 
         // Insert first vector
         let vector = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]; // [1.0, 2.0, 3.0]
-        insert_hnsw(
-            &db,
-            &mut metadata,
-            "test_table",
-            "embedding",
-            1,
-            &vector,
-            None,
-        )
-        .unwrap();
+        insert_hnsw(&db, &mut metadata, &test_index(), 1, &vector, None).unwrap();
 
         // Verify metadata updated
         assert_eq!(metadata.entry_point_rowid, 1);
@@ -601,7 +553,7 @@ mod tests {
         assert!(metadata.entry_point_level >= 0);
 
         // Verify node was persisted
-        let node = storage::fetch_node_data(&db, "test_table", "embedding", 1, None)
+        let node = storage::fetch_node_data(&db, &test_index(), 1, None)
             .unwrap()
             .expect("Node should exist");
 
@@ -612,7 +564,7 @@ mod tests {
     #[test]
     fn test_insert_multiple_nodes() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let mut metadata = HnswMetadata::new(3, VectorType::Float32, DistanceMetric::L2);
 
@@ -632,22 +584,13 @@ mod tests {
                 0,
                 0,
             ];
-            insert_hnsw(
-                &db,
-                &mut metadata,
-                "test_table",
-                "embedding",
-                i,
-                &vector,
-                None,
-            )
-            .unwrap();
+            insert_hnsw(&db, &mut metadata, &test_index(), i, &vector, None).unwrap();
         }
 
         // Verify all nodes inserted
         assert_eq!(metadata.num_nodes, 5);
 
-        let count = storage::count_nodes(&db, "test_table", "embedding").unwrap();
+        let count = storage::count_nodes(&db, &test_index()).unwrap();
         assert_eq!(count, 5);
 
         // Verify entry point is set
@@ -657,23 +600,14 @@ mod tests {
     #[test]
     fn test_insert_creates_edges() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let mut metadata = HnswMetadata::new(3, VectorType::Float32, DistanceMetric::L2);
 
         // Insert a few vectors
         for i in 1..=3 {
             let vector = vec![i as u8, 0, 0, 0, i as u8, 0, 0, 0, i as u8, 0, 0, 0];
-            insert_hnsw(
-                &db,
-                &mut metadata,
-                "test_table",
-                "embedding",
-                i,
-                &vector,
-                None,
-            )
-            .unwrap();
+            insert_hnsw(&db, &mut metadata, &test_index(), i, &vector, None).unwrap();
         }
 
         // Check that edges were created (at least for some nodes)

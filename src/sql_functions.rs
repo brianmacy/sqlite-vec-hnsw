@@ -2,13 +2,12 @@
 
 use crate::distance::{DistanceMetric, distance};
 use crate::error::{Error, Result};
-use crate::hnsw::HnswParams;
-use crate::hnsw::rebuild::clear_hnsw_tables_internal;
-use crate::sql_name::checked;
+use crate::rebuild;
+use crate::sql_name::{checked, qualified};
 use crate::vector::{Vector, VectorType};
-use rusqlite::Connection;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -436,73 +435,44 @@ fn register_vec_debug(_db: &Connection) -> Result<()> {
     ))
 }
 
-/// Run `work` so that it either happens completely or, on an error, not at all. Works inside a transaction and outside.
-fn all_or_nothing<T>(
-    conn: &Connection,
-    work: impl FnOnce() -> rusqlite::Result<T>,
-) -> rusqlite::Result<T> {
-    let in_transaction = !conn.is_autocommit();
-    conn.execute_batch("SAVEPOINT vec_all_or_nothing")?;
-    // Outside a transaction the RELEASE is the commit, which can fail too
-    let error = match work() {
-        Ok(value) => match conn.execute_batch("RELEASE vec_all_or_nothing") {
-            Ok(()) => return Ok(value),
-            Err(error) => error,
-        },
-        Err(error) => error,
-    };
-    // Some errors make SQLite roll back everything by itself. Otherwise the savepoint must not stay open: later writes
-    // would wait for a commit that never comes.
-    if !conn.is_autocommit() {
-        let undone =
-            conn.execute_batch("ROLLBACK TO vec_all_or_nothing; RELEASE vec_all_or_nothing");
-        if undone.is_err() && !in_transaction {
-            conn.execute_batch("ROLLBACK")?;
-        } else {
-            undone?;
+/// An error for a function to return. SQLite forgets the code of one that has a text, and programs need to know an
+/// interrupt or a locked database by its code; SQLite has a text for those.
+fn with_code(error: rusqlite::Error) -> rusqlite::Error {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) if code.code != ErrorCode::Unknown => {
+            rusqlite::Error::SqliteFailure(code, None)
         }
+        other => other,
     }
-    Err(error)
 }
 
-/// Rebuild an index by adding every vector to it again. Returns how many there were.
-fn rebuild_hnsw(
-    conn: &Connection,
-    table_name: &str,
-    column_name: &str,
-    new_m: Option<i32>,
-    new_ef_construction: Option<i32>,
-) -> rusqlite::Result<usize> {
-    let mut settings = vec![
-        "entry_point_rowid = -1".to_string(),
-        "entry_point_level = -1".to_string(),
-        "num_nodes = 0".to_string(),
-        "hnsw_version = 1".to_string(),
-        format!("max_level = {}", HnswParams::default().max_level),
-    ];
-    if let Some(m) = new_m {
-        settings.push(format!("m = {}", m));
-        settings.push(format!("max_m0 = {}", m * 2));
+/// The database and the name of a vec0 table: in `main` first, then in `temp` and the attached ones.
+fn vec0_table(conn: &Connection, name: &str) -> rusqlite::Result<(String, String)> {
+    let schemas: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_database_list ORDER BY seq")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    // No vec0 table can be created in a database with another name
+    for schema in schemas.into_iter().filter(|name| checked(name).is_ok()) {
+        let tables = qualified(&schema, "sqlite_master");
+        // The _info table is what no other kind of table has
+        let table: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT t.name FROM {tables} t, {tables} i WHERE t.type = 'table' AND t.rootpage = 0 \
+                     AND t.name = ?1 COLLATE NOCASE AND i.name = t.name || '_info' COLLATE NOCASE"
+                ),
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(table) = table {
+            return Ok((schema, table));
+        }
     }
-    if let Some(ef) = new_ef_construction {
-        settings.push(format!("ef_construction = {}", ef));
-    }
-    let settings = settings.join(", ");
-    conn.execute(
-        &format!("UPDATE \"{table_name}_{column_name}_hnsw_meta\" SET {settings} WHERE id = 1"),
-        [],
-    )?;
-    clear_hnsw_tables_internal(conn, table_name, column_name)
-        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-
-    // Writing a vector, even the same one, adds it to the index. No temporary table: SQLite refuses to drop one while
-    // another statement on the connection is reading.
-    conn.execute(
-        &format!(
-            "UPDATE \"{table_name}\" SET \"{column_name}\" = \"{column_name}\" WHERE \"{column_name}\" IS NOT NULL"
-        ),
-        [],
-    )
+    Err(rusqlite::Error::UserFunctionError(
+        format!("no such vec0 table: {name}").into(),
+    ))
 }
 
 fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
@@ -547,9 +517,14 @@ fn register_vec_rebuild_hnsw(db: &Connection) -> Result<()> {
             // Get database connection using Context::get_connection()
             let conn = unsafe { ctx.get_connection()? };
 
-            let vector_count = all_or_nothing(&conn, || {
-                rebuild_hnsw(&conn, &table_name, &column_name, new_m, new_ef_construction)
-            })?;
+            let request = rebuild::Request {
+                column: column_name.clone(),
+                m: new_m,
+                ef_construction: new_ef_construction,
+            };
+            let vector_count = vec0_table(&conn, &table_name)
+                .and_then(|(schema, table)| rebuild::run(&conn, &schema, &table, request))
+                .map_err(with_code)?;
 
             Ok(format!("Rebuilt HNSW index for {}.{}: {} vectors", table_name, column_name, vector_count))
         },

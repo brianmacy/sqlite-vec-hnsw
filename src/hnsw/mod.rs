@@ -2,14 +2,16 @@
 
 pub mod cache;
 pub mod insert;
-pub mod rebuild;
 pub mod search;
+pub mod statements;
 pub mod storage;
 
+use crate::connection_ext::step_error;
 use crate::distance::DistanceMetric;
 use crate::error::{Error, Result};
+use crate::sql_name::IndexTables;
 use crate::vector::{IndexQuantization, VectorType};
-use rusqlite::{Connection, OptionalExtension, Statement};
+use rusqlite::{Connection, OptionalExtension};
 
 /// HNSW index parameters
 #[derive(Debug, Clone, Copy)]
@@ -127,10 +129,36 @@ pub struct HnswMetadata {
 }
 
 impl HnswMetadata {
+    /// Whether the index has no rows. -1 alone can also be the rowid of a row.
+    pub fn is_empty(&self) -> bool {
+        self.entry_point_rowid == -1 && self.entry_point_level == -1
+    }
+
+    /// Whether the index holds normalized vectors. Only `float` vectors can be.
+    fn is_normalized(&self) -> bool {
+        self.distance_metric == DistanceMetric::Cosine
+            && self.normalize_vectors
+            && self.element_type == VectorType::Float32
+    }
+
+    /// Whether the index holds the `float` vectors of the table as int8.
+    fn is_quantized(&self) -> bool {
+        self.index_quantization == IndexQuantization::Int8
+            && self.element_type == VectorType::Float32
+    }
+
+    /// The type of the vectors in the index
+    pub fn stored_element_type(&self) -> VectorType {
+        match self.is_quantized() {
+            true => VectorType::Int8,
+            false => self.element_type,
+        }
+    }
+
     /// Get the internal distance metric used for graph operations
     /// For Cosine with normalization, we use L2 internally for numerical stability
     pub fn internal_distance_metric(&self) -> DistanceMetric {
-        if self.distance_metric == DistanceMetric::Cosine && self.normalize_vectors {
+        if self.is_normalized() {
             DistanceMetric::L2
         } else {
             self.distance_metric
@@ -140,11 +168,14 @@ impl HnswMetadata {
     /// Convert internal L2 distance to the user-requested metric
     /// For Cosine with normalized vectors: cosine_distance = L2² / 2
     pub fn convert_distance_for_output(&self, internal_dist: f32) -> f32 {
-        if self.distance_metric == DistanceMetric::Cosine && self.normalize_vectors {
-            // L2² / 2 = cosine_distance for normalized vectors
-            (internal_dist * internal_dist) / 2.0
-        } else {
-            internal_dist
+        let distance = match self.is_quantized() {
+            // The index holds 127 for 1.0
+            true => internal_dist / crate::vector::INDEX_INT8_SCALE,
+            false => internal_dist,
+        };
+        match self.is_normalized() {
+            true => distance * distance / 2.0,
+            false => distance,
         }
     }
 }
@@ -194,12 +225,8 @@ impl HnswMetadata {
     }
 
     /// Load metadata from shadow table (single row schema). An error if an index cannot have these values.
-    pub fn load_from_db(
-        db: &Connection,
-        table_name: &str,
-        column_name: &str,
-    ) -> Result<Option<Self>> {
-        let metadata = Self::load_unchecked(db, table_name, column_name)?;
+    pub fn load_from_db(db: &Connection, tables: &IndexTables) -> Result<Option<Self>> {
+        let metadata = Self::load_unchecked(db, tables)?;
         if let Some(metadata) = &metadata {
             metadata.check()?;
         }
@@ -225,13 +252,7 @@ impl HnswMetadata {
     }
 
     /// Load metadata as it is in the shadow table, to repair or replace it.
-    pub(crate) fn load_unchecked(
-        db: &Connection,
-        table_name: &str,
-        column_name: &str,
-    ) -> Result<Option<Self>> {
-        let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
-
+    pub(crate) fn load_unchecked(db: &Connection, tables: &IndexTables) -> Result<Option<Self>> {
         // Single SELECT for all metadata (index_quantization, normalize_vectors are optional for backwards compat)
         let query = format!(
             "SELECT m, max_m0, ef_construction, ef_search, max_level, level_factor, \
@@ -239,8 +260,8 @@ impl HnswMetadata {
              element_type, distance_metric, rng_seed, hnsw_version, \
              COALESCE(index_quantization, 'none') as index_quantization, \
              COALESCE(normalize_vectors, 1) as normalize_vectors \
-             FROM \"{}\" WHERE id = 1",
-            meta_table
+             FROM {} WHERE id = 1",
+            tables.meta
         );
 
         let result = db
@@ -305,18 +326,48 @@ impl HnswMetadata {
         }
     }
 
-    /// Save metadata to shadow table (single row schema)
-    pub fn save_to_db(&self, db: &Connection, table_name: &str, column_name: &str) -> Result<()> {
-        let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
+    /// Take over what was chosen for this index after its table was created, unless it cannot be right: the parameters
+    /// given to `vec_rebuild_hnsw`, and the search size.
+    pub(crate) fn keep_choices(&mut self, db: &Connection, tables: &IndexTables) -> Result<()> {
+        let sql = format!(
+            "SELECT m, max_m0, ef_construction, ef_search FROM {} WHERE id = 1",
+            tables.meta
+        );
+        let stored: Option<[Option<i32>; 4]> = db
+            .query_row(&sql, [], |row| {
+                // A value of another type is damaged
+                Ok([0, 1, 2, 3].map(|column| row.get(column).ok()))
+            })
+            .optional()?;
+        let Some([m, max_m0, ef_construction, ef_search]) = stored else {
+            return Ok(());
+        };
+        if let (Some(m), Some(max_m0)) = (m, max_m0)
+            && m >= 2
+            && max_m0 >= 4
+        {
+            self.params.m = m;
+            self.params.max_m0 = max_m0;
+        }
+        if let Some(ef_construction) = ef_construction.filter(|&ef| ef >= 0) {
+            self.params.ef_construction = ef_construction;
+        }
+        if let Some(ef_search) = ef_search.filter(|&ef| ef >= 0) {
+            self.params.ef_search = ef_search;
+        }
+        Ok(())
+    }
 
+    /// Save metadata to shadow table (single row schema)
+    pub fn save_to_db(&self, db: &Connection, tables: &IndexTables) -> Result<()> {
         // Single INSERT OR REPLACE for all metadata
         let sql = format!(
-            "INSERT OR REPLACE INTO \"{}\" \
+            "INSERT OR REPLACE INTO {} \
              (id, m, max_m0, ef_construction, ef_search, max_level, level_factor, \
               entry_point_rowid, entry_point_level, num_nodes, dimensions, \
               element_type, distance_metric, rng_seed, hnsw_version, index_quantization, normalize_vectors) \
              VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            meta_table
+            tables.meta
         );
 
         db.execute(
@@ -346,23 +397,16 @@ impl HnswMetadata {
 
     /// Save only dynamic fields that change during operations (single UPDATE)
     /// Only saves: entry_point, num_nodes, hnsw_version
-    pub fn save_dynamic_to_db(
-        &self,
-        db: &Connection,
-        table_name: &str,
-        column_name: &str,
-    ) -> Result<()> {
-        let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
-
+    pub fn save_dynamic_to_db(&self, db: &Connection, tables: &IndexTables) -> Result<()> {
         // Single UPDATE for dynamic fields
         let sql = format!(
-            "UPDATE \"{}\" SET \
+            "UPDATE {} SET \
              entry_point_rowid = ?, \
              entry_point_level = ?, \
              num_nodes = ?, \
              hnsw_version = ? \
              WHERE id = 1",
-            meta_table
+            tables.meta
         );
 
         db.execute(
@@ -407,10 +451,7 @@ impl HnswMetadata {
         // Guard drops here, automatically resets statement
 
         if rc != ffi::SQLITE_DONE {
-            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
+            return Err(step_error(guard.as_ptr(), rc));
         }
         Ok(())
     }
@@ -425,18 +466,11 @@ impl HnswMetadata {
     /// consistency within our operation.
     ///
     /// This replaces the old validate_and_refresh which had version checking overhead.
-    pub fn refresh_entry_point(
-        &mut self,
-        db: &Connection,
-        table_name: &str,
-        column_name: &str,
-    ) -> Result<()> {
-        let meta_table = format!("{}_{}_hnsw_meta", table_name, column_name);
-
+    pub fn refresh_entry_point(&mut self, db: &Connection, tables: &IndexTables) -> Result<()> {
         // Read only the dynamic fields we need - single row, 3 columns
         let query = format!(
-            "SELECT entry_point_rowid, entry_point_level, num_nodes FROM \"{}\" WHERE id = 1",
-            meta_table
+            "SELECT entry_point_rowid, entry_point_level, num_nodes FROM {} WHERE id = 1",
+            tables.meta
         );
 
         if let Some((entry_rowid, entry_level, num_nodes)) = db
@@ -476,68 +510,30 @@ impl HnswMetadata {
             .ok_or_else(|| Error::InvalidParameter("null statement".to_string()))?;
 
         let rc = ffi::sqlite3_step(guard.as_ptr());
-        if rc == ffi::SQLITE_ROW {
-            self.entry_point_rowid = ffi::sqlite3_column_int64(guard.as_ptr(), 0);
-            self.entry_point_level = ffi::sqlite3_column_int(guard.as_ptr(), 1);
-            self.num_nodes = ffi::sqlite3_column_int(guard.as_ptr(), 2);
+        if rc != ffi::SQLITE_ROW {
+            return Err(crate::connection_ext::step_error(guard.as_ptr(), rc));
         }
+        self.entry_point_rowid = ffi::sqlite3_column_int64(guard.as_ptr(), 0);
+        self.entry_point_level = ffi::sqlite3_column_int(guard.as_ptr(), 1);
+        self.num_nodes = ffi::sqlite3_column_int(guard.as_ptr(), 2);
         // Guard drops here, automatically resets statement
 
         self.check()
     }
 }
 
-/// Statement cache for HNSW operations (per connection, per vector column)
-pub struct HnswStatementCache<'conn> {
-    // Read operations
-    pub get_node_data: Option<Statement<'conn>>,
-    pub get_node_level: Option<Statement<'conn>>,
-    pub get_edges: Option<Statement<'conn>>,
-    pub get_meta_value: Option<Statement<'conn>>,
-
-    // Write operations
-    pub insert_node: Option<Statement<'conn>>,
-    pub insert_edge: Option<Statement<'conn>>,
-    pub delete_edges_from: Option<Statement<'conn>>,
-    pub update_meta: Option<Statement<'conn>>,
-}
-
-impl<'conn> HnswStatementCache<'conn> {
-    /// Create a new empty statement cache
-    pub fn new() -> Self {
-        HnswStatementCache {
-            get_node_data: None,
-            get_node_level: None,
-            get_edges: None,
-            get_meta_value: None,
-            insert_node: None,
-            insert_edge: None,
-            delete_edges_from: None,
-            update_meta: None,
-        }
-    }
-
-    /// Clear all cached statements
-    pub fn clear(&mut self) {
-        *self = Self::new();
-    }
-}
-
-impl<'conn> Default for HnswStatementCache<'conn> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // NOTE: HNSW operations use page-cache based design (no in-memory index struct)
 // - insert::insert_hnsw() for vector insertion with HNSW indexing
 // - search::search_hnsw() for k-NN queries using HNSW graph
-// - rebuild::rebuild_hnsw_index() for rebuilding indexes
 // All functions query shadow tables directly rather than maintaining in-memory state
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_index() -> IndexTables {
+        IndexTables::new("main", "test_table", "embedding")
+    }
 
     #[test]
     fn test_hnsw_params_default() {
@@ -577,14 +573,14 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
 
         // Create HNSW shadow tables
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         // Create and save metadata
         let metadata = HnswMetadata::new(384, VectorType::Float32, DistanceMetric::L2);
-        metadata.save_to_db(&db, "test_table", "embedding").unwrap();
+        metadata.save_to_db(&db, &test_index()).unwrap();
 
         // Load it back
-        let loaded = HnswMetadata::load_from_db(&db, "test_table", "embedding")
+        let loaded = HnswMetadata::load_from_db(&db, &test_index())
             .unwrap()
             .expect("Metadata should exist");
 
@@ -600,20 +596,10 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
 
         // Try to load from non-existent table (should return None gracefully)
-        let result = HnswMetadata::load_from_db(&db, "nonexistent", "col");
+        let result =
+            HnswMetadata::load_from_db(&db, &IndexTables::new("main", "nonexistent", "col"));
 
         // Should not panic, just return None
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_hnsw_statement_cache() {
-        let cache = HnswStatementCache::new();
-        assert!(cache.get_node_data.is_none());
-        assert!(cache.insert_node.is_none());
-
-        let mut cache2 = HnswStatementCache::default();
-        cache2.clear();
-        assert!(cache2.get_edges.is_none());
     }
 }

@@ -96,7 +96,7 @@ fn index_settings_out_of_range() {
     }
 }
 
-/// `CREATE VIRTUAL TABLE` accepts any number for some of these, and negative ones act as no limit.
+/// Earlier versions of `CREATE VIRTUAL TABLE` accepted any number for these, and negative ones act as no limit.
 #[test]
 fn unusual_index_settings_still_work() {
     for setting in ["m", "max_m0", "ef_construction", "ef_search"] {
@@ -114,7 +114,7 @@ fn unusual_index_settings_still_work() {
             assert!((least..=3).contains(&found), "{setting} = {value}: {found}");
         }
     }
-    for option in ["M=0", "M=-1", "ef_construction=0", "ef_construction=-1"] {
+    for option in ["ef_construction=0", "ef_construction=-1"] {
         let db = damaged(&format!("v float[3] hnsw({option})"), "");
         assert!(!search(&db, &query()).unwrap().is_empty(), "{option}");
     }

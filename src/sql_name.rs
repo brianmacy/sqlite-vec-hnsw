@@ -23,6 +23,34 @@ pub(crate) fn index_name(written: &str) -> Result<&str> {
     checked(inner.unwrap_or(written))
 }
 
+/// `"schema"."table"`, ready for a statement. The schema is never left out: SQLite would then look for the table in
+/// `temp` and `main` first, and create it in `main`.
+pub(crate) fn qualified(schema: &str, table: &str) -> String {
+    format!("\"{schema}\".\"{table}\"")
+}
+
+/// The tables that hold the index of one vector column, ready for a statement.
+///
+/// They are in the database of the virtual table, and named after the table and the column.
+#[derive(Debug, Clone)]
+pub struct IndexTables {
+    pub(crate) meta: String,
+    pub(crate) nodes: String,
+    pub(crate) edges: String,
+}
+
+impl IndexTables {
+    /// `schema` is `main`, `temp` or the name given in `ATTACH`.
+    pub fn new(schema: &str, table: &str, column: &str) -> Self {
+        let name = |part: &str| qualified(schema, &format!("{table}_{column}_hnsw_{part}"));
+        IndexTables {
+            meta: name("meta"),
+            nodes: name("nodes"),
+            edges: name("edges"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

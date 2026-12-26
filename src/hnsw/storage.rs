@@ -7,7 +7,9 @@
 //! All functions that use cached statements employ `StmtHandleGuard` for RAII-based
 //! statement reset. This ensures shared-cache locks are released even on error paths.
 
-use crate::error::{Error, Result};
+use crate::connection_ext::step_error;
+use crate::error::{Error, Result, is_missing_table};
+use crate::sql_name::IndexTables;
 use crate::vtab::StmtHandleGuard;
 use rusqlite::{Connection, OptionalExtension, ffi};
 
@@ -26,6 +28,9 @@ unsafe fn column_blob(stmt: *mut ffi::sqlite3_stmt, column: i32) -> Vec<u8> {
     }
 }
 
+/// A link between two nodes: from, to, level, distance
+pub type Edge = (i64, i64, i32, f32);
+
 /// HNSW node data
 #[derive(Debug, Clone)]
 pub struct HnswNode {
@@ -38,16 +43,14 @@ pub struct HnswNode {
 ///
 /// # Arguments
 /// * `db` - Database connection
-/// * `table_name` - Virtual table name
-/// * `column_name` - Vector column name
+/// * `tables` - Tables of the index
 /// * `rowid` - Node rowid to fetch
 ///
 /// # Returns
 /// Node data if found, None otherwise
 pub fn fetch_node_data(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     rowid: i64,
     cached_stmt: Option<*mut ffi::sqlite3_stmt>,
 ) -> Result<Option<HnswNode>> {
@@ -80,19 +83,15 @@ pub fn fetch_node_data(
                 return Ok(None);
             } else {
                 // Guard drops here, automatically resets statement even on error
-                return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rc),
-                    None,
-                )));
+                return Err(step_error(guard.as_ptr(), rc));
             }
         }
     }
 
     // Slow path fallback: parse SQL every time
-    let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
     let query = format!(
-        "SELECT rowid, level, vector FROM \"{}\" WHERE rowid = ?",
-        nodes_table
+        "SELECT rowid, level, vector FROM {} WHERE rowid = ?",
+        tables.nodes
     );
 
     db.query_row(&query, [rowid], |row| {
@@ -107,14 +106,8 @@ pub fn fetch_node_data(
 }
 
 /// Fetch node level only (lighter query than full node data)
-pub fn fetch_node_level(
-    db: &Connection,
-    table_name: &str,
-    column_name: &str,
-    rowid: i64,
-) -> Result<Option<i32>> {
-    let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
-    let query = format!("SELECT level FROM \"{}\" WHERE rowid = ?", nodes_table);
+pub fn fetch_node_level(db: &Connection, tables: &IndexTables, rowid: i64) -> Result<Option<i32>> {
+    let query = format!("SELECT level FROM {} WHERE rowid = ?", tables.nodes);
 
     db.query_row(&query, [rowid], |row| row.get::<_, i32>(0))
         .optional()
@@ -130,8 +123,7 @@ pub fn fetch_node_level(
 /// List of neighbor rowids at the given level
 pub fn fetch_neighbors_cached(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     from_rowid: i64,
     level: i32,
     cached_stmt: Option<*mut ffi::sqlite3_stmt>,
@@ -157,10 +149,7 @@ pub fn fetch_neighbors_cached(
                     break;
                 } else {
                     // Guard drops here, automatically resets statement
-                    return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rc),
-                        None,
-                    )));
+                    return Err(step_error(guard.as_ptr(), rc));
                 }
             }
 
@@ -170,10 +159,9 @@ pub fn fetch_neighbors_cached(
     }
 
     // Slow path fallback: prepare statement each time (only for testing/fallback)
-    let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
     let query = format!(
-        "SELECT to_rowid FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-        edges_table
+        "SELECT to_rowid FROM {} WHERE from_rowid = ? AND level = ?",
+        tables.edges
     );
 
     let mut stmt = db.prepare(&query).map_err(Error::Sqlite)?;
@@ -195,8 +183,7 @@ pub fn fetch_neighbors_cached(
 /// List of (neighbor_rowid, distance) tuples at the given level
 pub fn fetch_neighbors_with_distances(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     from_rowid: i64,
     level: i32,
     cached_stmt: Option<*mut ffi::sqlite3_stmt>,
@@ -222,10 +209,7 @@ pub fn fetch_neighbors_with_distances(
                     break;
                 } else {
                     // Guard drops here, automatically resets statement
-                    return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rc),
-                        None,
-                    )));
+                    return Err(step_error(guard.as_ptr(), rc));
                 }
             }
 
@@ -235,10 +219,9 @@ pub fn fetch_neighbors_with_distances(
     }
 
     // Slow path fallback
-    let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
     let query = format!(
-        "SELECT to_rowid, distance FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-        edges_table
+        "SELECT to_rowid, distance FROM {} WHERE from_rowid = ? AND level = ?",
+        tables.edges
     );
 
     let mut stmt = db.prepare(&query).map_err(Error::Sqlite)?;
@@ -256,8 +239,7 @@ pub fn fetch_neighbors_with_distances(
 /// Insert a new node into the HNSW index
 pub fn insert_node(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     rowid: i64,
     level: i32,
     vector: &[u8],
@@ -284,19 +266,15 @@ pub fn insert_node(
             let rc = ffi::sqlite3_step(guard.as_ptr());
             if rc != ffi::SQLITE_DONE {
                 // Guard drops here, automatically resets statement
-                return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rc),
-                    None,
-                )));
+                return Err(step_error(guard.as_ptr(), rc));
             }
             // Guard drops here, automatically resets statement
         }
     } else {
         // Slow path fallback
-        let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
         let insert_sql = format!(
-            "INSERT OR REPLACE INTO \"{}\" (rowid, level, vector) VALUES (?, ?, ?)",
-            nodes_table
+            "INSERT OR REPLACE INTO {} (rowid, level, vector) VALUES (?, ?, ?)",
+            tables.nodes
         );
 
         db.execute(&insert_sql, rusqlite::params![rowid, level, vector])
@@ -309,8 +287,7 @@ pub fn insert_node(
 /// Insert an edge between two nodes at a specific level
 pub fn insert_edge(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     from_rowid: i64,
     to_rowid: i64,
     level: i32,
@@ -330,19 +307,15 @@ pub fn insert_edge(
             let rc = ffi::sqlite3_step(guard.as_ptr());
             if rc != ffi::SQLITE_DONE {
                 // Guard drops here, automatically resets statement
-                return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rc),
-                    None,
-                )));
+                return Err(step_error(guard.as_ptr(), rc));
             }
             // Guard drops here, automatically resets statement
         }
     } else {
         // Slow path fallback
-        let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
         let insert_sql = format!(
-            "INSERT OR IGNORE INTO \"{}\" (from_rowid, to_rowid, level) VALUES (?, ?, ?)",
-            edges_table
+            "INSERT OR IGNORE INTO {} (from_rowid, to_rowid, level) VALUES (?, ?, ?)",
+            tables.edges
         );
 
         db.execute(&insert_sql, rusqlite::params![from_rowid, to_rowid, level])
@@ -355,17 +328,10 @@ pub fn insert_edge(
 /// Insert multiple edges in a single batch operation
 /// Uses multi-row INSERT for efficiency: INSERT INTO edges VALUES (?,?,?,?),(?,?,?,?),...
 /// Now includes distance for O(1) prune operations
-pub fn insert_edges_batch(
-    db: &Connection,
-    table_name: &str,
-    column_name: &str,
-    edges: &[(i64, i64, i32, f32)], // (from_rowid, to_rowid, level, distance)
-) -> Result<()> {
+pub fn insert_edges_batch(db: &Connection, tables: &IndexTables, edges: &[Edge]) -> Result<()> {
     if edges.is_empty() {
         return Ok(());
     }
-
-    let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
 
     // Build multi-row INSERT: INSERT OR IGNORE INTO edges (from_rowid, to_rowid, level, distance) VALUES (?,?,?,?),(?,?,?,?),...
     // SQLite supports up to 999 parameters, so batch in chunks of 249 edges (4 params each)
@@ -374,8 +340,8 @@ pub fn insert_edges_batch(
     for chunk in edges.chunks(MAX_EDGES_PER_BATCH) {
         let placeholders: Vec<&str> = (0..chunk.len()).map(|_| "(?,?,?,?)").collect();
         let sql = format!(
-            "INSERT OR IGNORE INTO \"{}\" (from_rowid, to_rowid, level, distance) VALUES {}",
-            edges_table,
+            "INSERT OR IGNORE INTO {} (from_rowid, to_rowid, level, distance) VALUES {}",
+            tables.edges,
             placeholders.join(",")
         );
 
@@ -398,15 +364,12 @@ pub fn insert_edges_batch(
 /// Uses SELECT ... WHERE rowid IN (?, ?, ...) for efficiency
 pub fn fetch_nodes_batch(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     rowids: &[i64],
 ) -> Result<Vec<HnswNode>> {
     if rowids.is_empty() {
         return Ok(Vec::new());
     }
-
-    let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
 
     // SQLite supports up to 999 parameters, batch if needed
     const MAX_ROWIDS_PER_BATCH: usize = 999;
@@ -415,8 +378,8 @@ pub fn fetch_nodes_batch(
     for chunk in rowids.chunks(MAX_ROWIDS_PER_BATCH) {
         let placeholders: Vec<&str> = (0..chunk.len()).map(|_| "?").collect();
         let sql = format!(
-            "SELECT rowid, level, vector FROM \"{}\" WHERE rowid IN ({})",
-            nodes_table,
+            "SELECT rowid, level, vector FROM {} WHERE rowid IN ({})",
+            tables.nodes,
             placeholders.join(",")
         );
 
@@ -473,9 +436,9 @@ pub unsafe fn fetch_nodes_batch_cached(
     for (i, &rowid) in rowids.iter().enumerate() {
         ffi::sqlite3_bind_int64(guard.as_ptr(), (i + 1) as i32, rowid);
     }
-    // Pad with -1 for unused slots (won't match any rowid)
+    // Unused slots repeat the first rowid, which gives no second row for it. Any other number could be another row
     for i in rowids.len()..padded_size {
-        ffi::sqlite3_bind_int64(guard.as_ptr(), (i + 1) as i32, -1);
+        ffi::sqlite3_bind_int64(guard.as_ptr(), (i + 1) as i32, rowids[0]);
     }
 
     // Collect results
@@ -498,10 +461,7 @@ pub unsafe fn fetch_nodes_batch_cached(
             break;
         } else {
             // Guard drops here, automatically resets statement
-            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rc),
-                None,
-            )));
+            return Err(step_error(guard.as_ptr(), rc));
         }
     }
 
@@ -513,8 +473,7 @@ pub unsafe fn fetch_nodes_batch_cached(
 /// Uses DELETE ... WHERE to_rowid IN (?, ?, ...) for efficiency
 pub fn delete_edges_batch(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     from_rowid: i64,
     level: i32,
     to_rowids: &[i64],
@@ -523,8 +482,6 @@ pub fn delete_edges_batch(
         return Ok(());
     }
 
-    let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
-
     // SQLite supports up to 999 parameters, batch if needed
     // We use 2 params for from_rowid and level, leaving 997 for to_rowids
     const MAX_ROWIDS_PER_BATCH: usize = 997;
@@ -532,8 +489,8 @@ pub fn delete_edges_batch(
     for chunk in to_rowids.chunks(MAX_ROWIDS_PER_BATCH) {
         let placeholders: Vec<&str> = (0..chunk.len()).map(|_| "?").collect();
         let sql = format!(
-            "DELETE FROM \"{}\" WHERE from_rowid = ? AND level = ? AND to_rowid IN ({})",
-            edges_table,
+            "DELETE FROM {} WHERE from_rowid = ? AND level = ? AND to_rowid IN ({})",
+            tables.edges,
             placeholders.join(",")
         );
 
@@ -554,8 +511,7 @@ pub fn delete_edges_batch(
 /// Delete all outgoing edges from a node at a specific level
 pub fn delete_edges_from_level(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     from_rowid: i64,
     level: i32,
     cached_stmt: Option<*mut ffi::sqlite3_stmt>,
@@ -573,19 +529,15 @@ pub fn delete_edges_from_level(
             let rc = ffi::sqlite3_step(guard.as_ptr());
             if rc != ffi::SQLITE_DONE {
                 // Guard drops here, automatically resets statement
-                return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rc),
-                    None,
-                )));
+                return Err(step_error(guard.as_ptr(), rc));
             }
             // Guard drops here, automatically resets statement
         }
     } else {
         // Slow path fallback
-        let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
         let delete_sql = format!(
-            "DELETE FROM \"{}\" WHERE from_rowid = ? AND level = ?",
-            edges_table
+            "DELETE FROM {} WHERE from_rowid = ? AND level = ?",
+            tables.edges
         );
 
         db.execute(&delete_sql, [from_rowid, level as i64])
@@ -597,16 +549,10 @@ pub fn delete_edges_from_level(
 
 /// Get all nodes at a specific level (for rebuild operations)
 /// Note: levels table removed for performance - queries nodes table directly
-pub fn get_nodes_at_level(
-    db: &Connection,
-    table_name: &str,
-    column_name: &str,
-    level: i32,
-) -> Result<Vec<i64>> {
-    let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
+pub fn get_nodes_at_level(db: &Connection, tables: &IndexTables, level: i32) -> Result<Vec<i64>> {
     let query = format!(
-        "SELECT rowid FROM \"{}\" WHERE level >= ? ORDER BY rowid",
-        nodes_table
+        "SELECT rowid FROM {} WHERE level >= ? ORDER BY rowid",
+        tables.nodes
     );
 
     let mut stmt = db.prepare(&query).map_err(Error::Sqlite)?;
@@ -624,19 +570,15 @@ pub fn get_nodes_at_level(
 /// Query: SELECT n.rowid, n.level, n.vector FROM edges e JOIN nodes n ON e.to_rowid = n.rowid WHERE e.from_rowid = ? AND e.level = ?
 pub fn fetch_neighbor_nodes_joined(
     db: &Connection,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     from_rowid: i64,
     level: i32,
 ) -> Result<Vec<HnswNode>> {
-    let edges_table = format!("{}_{}_hnsw_edges", table_name, column_name);
-    let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
-
     let query = format!(
-        "SELECT n.rowid, n.level, n.vector FROM \"{}\" e \
-         JOIN \"{}\" n ON e.to_rowid = n.rowid \
+        "SELECT n.rowid, n.level, n.vector FROM {} e \
+         JOIN {} n ON e.to_rowid = n.rowid \
          WHERE e.from_rowid = ? AND e.level = ?",
-        edges_table, nodes_table
+        tables.edges, tables.nodes
     );
 
     let mut stmt = db.prepare(&query).map_err(Error::Sqlite)?;
@@ -655,10 +597,78 @@ pub fn fetch_neighbor_nodes_joined(
     Ok(nodes)
 }
 
+/// Whether the index has a row with exactly this vector.
+pub(crate) fn has_node(
+    db: &Connection,
+    tables: &IndexTables,
+    rowid: i64,
+    vector: &[u8],
+) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE rowid = ? AND vector = ?)",
+        tables.nodes
+    );
+    Ok(db.query_row(&sql, rusqlite::params![rowid, vector], |row| row.get(0))?)
+}
+
+/// All links from and to a row.
+pub(crate) fn fetch_edges(db: &Connection, tables: &IndexTables, rowid: i64) -> Result<Vec<Edge>> {
+    let sql = format!(
+        "SELECT from_rowid, to_rowid, level, distance FROM {} WHERE from_rowid = ?1 OR to_rowid = ?1",
+        tables.edges
+    );
+    let mut statement = db.prepare(&sql)?;
+    let edges = statement.query_map([rowid], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    Ok(edges.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Take a row out of an index: its node, all links from and to it, and its place as the row where searches start.
+///
+/// Also works when the row has no node, on an index with damaged settings, and when tables of the index are missing, so
+/// that rows can always be deleted. The first statement writes: SQLite undoes the whole transaction when that is
+/// interrupted, but not when a read is.
+pub(crate) fn remove_node(db: &Connection, tables: &IndexTables, rowid: i64) -> Result<()> {
+    let IndexTables { meta, nodes, edges } = tables;
+    let removed =
+        unless_missing(db.execute(&format!("DELETE FROM {nodes} WHERE rowid = ?"), [rowid]))?;
+    unless_missing(db.execute(
+        &format!("DELETE FROM {edges} WHERE from_rowid = ?1 OR to_rowid = ?1"),
+        [rowid],
+    ))?;
+    // Another row on the highest level takes the place of the one where searches start
+    let next = |column: &str| {
+        format!(
+            "CASE entry_point_rowid WHEN ?1 \
+             THEN coalesce((SELECT {column} FROM {nodes} ORDER BY level DESC, rowid LIMIT 1), -1) \
+             ELSE entry_point_{column} END"
+        )
+    };
+    unless_missing(db.execute(
+        &format!(
+            "UPDATE {meta} SET num_nodes = max(num_nodes - ?2, 0), \
+             hnsw_version = (hnsw_version + 1) & 9223372036854775807, \
+             entry_point_rowid = {}, entry_point_level = {} WHERE id = 1",
+            next("rowid"),
+            next("level")
+        ),
+        rusqlite::params![rowid, removed as i64],
+    ))?;
+    Ok(())
+}
+
+/// The number of changed rows; none when the table does not exist.
+fn unless_missing(changed: rusqlite::Result<usize>) -> Result<usize> {
+    match changed {
+        Err(error) if is_missing_table(&error) => Ok(0),
+        changed => Ok(changed?),
+    }
+}
+
 /// Count total nodes in the index
-pub fn count_nodes(db: &Connection, table_name: &str, column_name: &str) -> Result<i32> {
-    let nodes_table = format!("{}_{}_hnsw_nodes", table_name, column_name);
-    let query = format!("SELECT COUNT(*) FROM \"{}\"", nodes_table);
+pub fn count_nodes(db: &Connection, tables: &IndexTables) -> Result<i32> {
+    let query = format!("SELECT COUNT(*) FROM {}", tables.nodes);
 
     db.query_row(&query, [], |row| row.get::<_, i32>(0))
         .map_err(Error::Sqlite)
@@ -669,17 +679,21 @@ mod tests {
     use super::*;
     use crate::shadow;
 
+    fn test_index() -> IndexTables {
+        IndexTables::new("main", "test_table", "embedding")
+    }
+
     #[test]
     fn test_insert_and_fetch_node() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         // Insert a node
         let vector = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]; // 3 floats
-        insert_node(&db, "test_table", "embedding", 1, 2, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 1, 2, &vector, None).unwrap();
 
         // Fetch it back
-        let node = fetch_node_data(&db, "test_table", "embedding", 1, None)
+        let node = fetch_node_data(&db, &test_index(), 1, None)
             .unwrap()
             .expect("Node should exist");
 
@@ -691,12 +705,12 @@ mod tests {
     #[test]
     fn test_fetch_node_level() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let vector = vec![1u8; 12];
-        insert_node(&db, "test_table", "embedding", 5, 3, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 5, 3, &vector, None).unwrap();
 
-        let level = fetch_node_level(&db, "test_table", "embedding", 5)
+        let level = fetch_node_level(&db, &test_index(), 5)
             .unwrap()
             .expect("Level should exist");
 
@@ -706,20 +720,20 @@ mod tests {
     #[test]
     fn test_insert_and_fetch_edges() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         // Insert some nodes first
         let vector = vec![1u8; 12];
-        insert_node(&db, "test_table", "embedding", 1, 2, &vector, None).unwrap();
-        insert_node(&db, "test_table", "embedding", 2, 2, &vector, None).unwrap();
-        insert_node(&db, "test_table", "embedding", 3, 2, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 1, 2, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 2, 2, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 3, 2, &vector, None).unwrap();
 
         // Insert edges from node 1 to nodes 2 and 3 at level 1
-        insert_edge(&db, "test_table", "embedding", 1, 2, 1, None).unwrap();
-        insert_edge(&db, "test_table", "embedding", 1, 3, 1, None).unwrap();
+        insert_edge(&db, &test_index(), 1, 2, 1, None).unwrap();
+        insert_edge(&db, &test_index(), 1, 3, 1, None).unwrap();
 
         // Fetch neighbors
-        let neighbors = fetch_neighbors_cached(&db, "test_table", "embedding", 1, 1, None).unwrap();
+        let neighbors = fetch_neighbors_cached(&db, &test_index(), 1, 1, None).unwrap();
 
         assert_eq!(neighbors.len(), 2);
         assert_eq!(neighbors[0], 2); // Should be sorted by distance
@@ -729,94 +743,90 @@ mod tests {
     #[test]
     fn test_delete_edges() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let vector = vec![1u8; 12];
-        insert_node(&db, "test_table", "embedding", 1, 2, &vector, None).unwrap();
-        insert_node(&db, "test_table", "embedding", 2, 2, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 1, 2, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 2, 2, &vector, None).unwrap();
 
         // Insert edges
-        insert_edge(&db, "test_table", "embedding", 1, 2, 0, None).unwrap();
-        insert_edge(&db, "test_table", "embedding", 1, 2, 1, None).unwrap();
+        insert_edge(&db, &test_index(), 1, 2, 0, None).unwrap();
+        insert_edge(&db, &test_index(), 1, 2, 1, None).unwrap();
 
         // Delete edges at level 0
-        delete_edges_from_level(&db, "test_table", "embedding", 1, 0, None).unwrap();
+        delete_edges_from_level(&db, &test_index(), 1, 0, None).unwrap();
 
         // Level 0 should be empty
-        let neighbors0 =
-            fetch_neighbors_cached(&db, "test_table", "embedding", 1, 0, None).unwrap();
+        let neighbors0 = fetch_neighbors_cached(&db, &test_index(), 1, 0, None).unwrap();
         assert_eq!(neighbors0.len(), 0);
 
         // Level 1 should still have the edge
-        let neighbors1 =
-            fetch_neighbors_cached(&db, "test_table", "embedding", 1, 1, None).unwrap();
+        let neighbors1 = fetch_neighbors_cached(&db, &test_index(), 1, 1, None).unwrap();
         assert_eq!(neighbors1.len(), 1);
     }
 
     #[test]
     fn test_get_nodes_at_level() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let vector = vec![1u8; 12];
         // Insert nodes with different levels
-        insert_node(&db, "test_table", "embedding", 1, 0, &vector, None).unwrap(); // Level 0 only
-        insert_node(&db, "test_table", "embedding", 2, 1, &vector, None).unwrap(); // Levels 0-1
-        insert_node(&db, "test_table", "embedding", 3, 2, &vector, None).unwrap(); // Levels 0-2
+        insert_node(&db, &test_index(), 1, 0, &vector, None).unwrap(); // Level 0 only
+        insert_node(&db, &test_index(), 2, 1, &vector, None).unwrap(); // Levels 0-1
+        insert_node(&db, &test_index(), 3, 2, &vector, None).unwrap(); // Levels 0-2
 
         // Get nodes at level 0 (all nodes)
-        let level0 = get_nodes_at_level(&db, "test_table", "embedding", 0).unwrap();
+        let level0 = get_nodes_at_level(&db, &test_index(), 0).unwrap();
         assert_eq!(level0.len(), 3);
 
         // Get nodes at level 1
-        let level1 = get_nodes_at_level(&db, "test_table", "embedding", 1).unwrap();
+        let level1 = get_nodes_at_level(&db, &test_index(), 1).unwrap();
         assert_eq!(level1.len(), 2); // Nodes 2 and 3
 
         // Get nodes at level 2
-        let level2 = get_nodes_at_level(&db, "test_table", "embedding", 2).unwrap();
+        let level2 = get_nodes_at_level(&db, &test_index(), 2).unwrap();
         assert_eq!(level2.len(), 1); // Only node 3
     }
 
     #[test]
     fn test_count_nodes() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         // Initially zero
-        let count = count_nodes(&db, "test_table", "embedding").unwrap();
+        let count = count_nodes(&db, &test_index()).unwrap();
         assert_eq!(count, 0);
 
         // Insert some nodes
         let vector = vec![1u8; 12];
         for i in 1..=5 {
-            insert_node(&db, "test_table", "embedding", i, 1, &vector, None).unwrap();
+            insert_node(&db, &test_index(), i, 1, &vector, None).unwrap();
         }
 
         // Should have 5 nodes
-        let count = count_nodes(&db, "test_table", "embedding").unwrap();
+        let count = count_nodes(&db, &test_index()).unwrap();
         assert_eq!(count, 5);
     }
 
     #[test]
     fn test_bidirectional_edges() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let vector = vec![1u8; 12];
-        insert_node(&db, "test_table", "embedding", 1, 1, &vector, None).unwrap();
-        insert_node(&db, "test_table", "embedding", 2, 1, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 1, 1, &vector, None).unwrap();
+        insert_node(&db, &test_index(), 2, 1, &vector, None).unwrap();
 
         // Insert bidirectional edges
-        insert_edge(&db, "test_table", "embedding", 1, 2, 0, None).unwrap();
-        insert_edge(&db, "test_table", "embedding", 2, 1, 0, None).unwrap();
+        insert_edge(&db, &test_index(), 1, 2, 0, None).unwrap();
+        insert_edge(&db, &test_index(), 2, 1, 0, None).unwrap();
 
         // Both directions should work
-        let neighbors1 =
-            fetch_neighbors_cached(&db, "test_table", "embedding", 1, 0, None).unwrap();
+        let neighbors1 = fetch_neighbors_cached(&db, &test_index(), 1, 0, None).unwrap();
         assert_eq!(neighbors1, vec![2]);
 
-        let neighbors2 =
-            fetch_neighbors_cached(&db, "test_table", "embedding", 2, 0, None).unwrap();
+        let neighbors2 = fetch_neighbors_cached(&db, &test_index(), 2, 0, None).unwrap();
         assert_eq!(neighbors2, vec![1]);
     }
 }

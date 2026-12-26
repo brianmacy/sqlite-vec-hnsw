@@ -6,10 +6,13 @@
 use crate::distance;
 use crate::error::{Error, Result};
 use crate::hnsw::HnswMetadata;
+use crate::hnsw::insert::index_vector;
+use crate::hnsw::statements::{HnswStmtCache, NODES_PER_BATCH};
 use crate::hnsw::storage;
-use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
+use crate::sql_name::IndexTables;
+use crate::vector::{Vector, VectorRef};
 use fixedbitset::FixedBitSet;
-use rusqlite::{Connection, ffi};
+use rusqlite::Connection;
 use std::collections::{BinaryHeap, HashSet};
 #[cfg(feature = "timing")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -170,22 +173,13 @@ pub fn reset_search_timing_stats() {
 #[inline(always)]
 pub fn reset_search_timing_stats() {}
 
-/// Cached statement pointers for search operations
-pub struct SearchStmtCache {
-    pub get_node_data: Option<*mut ffi::sqlite3_stmt>,
-    pub get_edges: Option<*mut ffi::sqlite3_stmt>,
-    /// Single batch fetch statement with 64 placeholders (pad unused with -1)
-    pub batch_fetch_nodes: Option<*mut ffi::sqlite3_stmt>,
-}
-
 /// Search context to reduce parameter count
 pub struct SearchContext<'a> {
     pub db: &'a Connection,
     pub metadata: &'a HnswMetadata,
-    pub table_name: &'a str,
-    pub column_name: &'a str,
+    pub tables: &'a IndexTables,
     pub query_vec: &'a Vector,
-    pub stmt_cache: Option<&'a SearchStmtCache>,
+    pub stmt_cache: Option<&'a HnswStmtCache>,
 }
 
 /// Candidate for exploration - min-heap ordering (closest first)
@@ -254,8 +248,7 @@ impl Ord for MaxCandidate {
 /// # Arguments
 /// * `db` - Database connection
 /// * `metadata` - HNSW index metadata
-/// * `table_name` - Virtual table name
-/// * `column_name` - Vector column name
+/// * `tables` - Tables of the index
 /// * `query_vector` - Query vector as bytes
 /// * `k` - Number of nearest neighbors to return
 /// * `ef_search` - Dynamic candidate list size (defaults to metadata.params.ef_search)
@@ -267,46 +260,28 @@ impl Ord for MaxCandidate {
 pub fn search_hnsw(
     db: &Connection,
     metadata: &HnswMetadata,
-    table_name: &str,
-    column_name: &str,
+    tables: &IndexTables,
     query_vector: &[u8],
     k: usize,
     ef_search: Option<i32>,
-    stmt_cache: Option<&SearchStmtCache>,
+    stmt_cache: Option<&HnswStmtCache>,
 ) -> Result<Vec<(i64, f32)>> {
-    // Check if index is empty
-    if metadata.entry_point_rowid == -1 {
+    // Before anything else, so that a wrong query is an error in an empty index too
+    let query_vec = index_vector(metadata, query_vector)?;
+    if metadata.is_empty() {
         return Ok(Vec::new());
     }
 
-    let ef = ef_search.unwrap_or(metadata.params.ef_search).max(k as i32);
-
-    // Parse query vector
-    let mut query_vec = Vector::from_blob(
-        query_vector,
-        metadata.element_type,
-        metadata.dimensions as usize,
-    )?;
-
-    // Normalize query vector if using Cosine distance (to match normalized stored vectors)
-    if metadata.normalize_vectors && metadata.element_type == VectorType::Float32 {
-        query_vec = query_vec.normalize()?;
-    }
-
-    // Optionally quantize query vector to match index storage
-    let query_vec = match metadata.index_quantization {
-        IndexQuantization::Int8 if metadata.element_type == VectorType::Float32 => {
-            query_vec.quantize_int8_for_index()?
-        }
-        _ => query_vec,
-    };
+    let k_or_most = i32::try_from(k).unwrap_or(i32::MAX);
+    let ef = ef_search
+        .unwrap_or(metadata.params.ef_search)
+        .max(k_or_most);
 
     // Create search context
     let ctx = SearchContext {
         db,
         metadata,
-        table_name,
-        column_name,
+        tables,
         query_vec: &query_vec,
         stmt_cache,
     };
@@ -368,25 +343,14 @@ pub fn search_layer(
     let mut results: BinaryHeap<MaxCandidate> = BinaryHeap::with_capacity(reserved_results + 1);
 
     // Get entry point node
-    let cached_node_stmt = ctx.stmt_cache.and_then(|c| c.get_node_data);
-    let entry_node = storage::fetch_node_data(
-        ctx.db,
-        ctx.table_name,
-        ctx.column_name,
-        entry_rowid,
-        cached_node_stmt,
-    )?
-    .ok_or_else(|| {
+    let cached_node_stmt = ctx.stmt_cache.map(|c| c.get_node_data);
+    let entry_node = storage::fetch_node_data(ctx.db, ctx.tables, entry_rowid, cached_node_stmt)?
+        .ok_or_else(|| {
         Error::InvalidParameter(format!("Entry point node {} not found", entry_rowid))
     })?;
 
     // Determine the element type for stored vectors (may be quantized)
-    let stored_element_type = match ctx.metadata.index_quantization {
-        IndexQuantization::Int8 if ctx.metadata.element_type == VectorType::Float32 => {
-            VectorType::Int8
-        }
-        _ => ctx.metadata.element_type,
-    };
+    let stored_element_type = ctx.metadata.stored_element_type();
 
     // Zero-copy: use VectorRef instead of Vector to avoid allocation
     let entry_ref = VectorRef::from_blob(
@@ -423,11 +387,10 @@ pub fn search_layer(
         }
 
         // Get neighbors of this candidate at the current level (rowids only - cheap)
-        let cached_edges_stmt = ctx.stmt_cache.and_then(|c| c.get_edges);
+        let cached_edges_stmt = ctx.stmt_cache.map(|c| c.get_edges);
         let neighbors = storage::fetch_neighbors_cached(
             ctx.db,
-            ctx.table_name,
-            ctx.column_name,
+            ctx.tables,
             candidate.rowid,
             level,
             cached_edges_stmt,
@@ -473,42 +436,33 @@ pub fn search_layer(
         // This saves ~64 FFI calls per small batch.
         let neighbor_nodes = if unvisited_neighbors.len() <= 4 {
             // Small batch: individual fetches are faster (fewer FFI calls)
-            let cached_node_stmt = ctx.stmt_cache.and_then(|c| c.get_node_data);
+            let cached_node_stmt = ctx.stmt_cache.map(|c| c.get_node_data);
             let mut nodes = Vec::with_capacity(unvisited_neighbors.len());
             for &rowid in &unvisited_neighbors {
-                if let Some(node) = storage::fetch_node_data(
-                    ctx.db,
-                    ctx.table_name,
-                    ctx.column_name,
-                    rowid,
-                    cached_node_stmt,
-                )? {
+                if let Some(node) =
+                    storage::fetch_node_data(ctx.db, ctx.tables, rowid, cached_node_stmt)?
+                {
                     nodes.push(node);
                 }
             }
             nodes
         } else if let Some(stmt) = ctx
             .stmt_cache
-            .and_then(|c| c.batch_fetch_nodes)
+            .map(|c| c.batch_fetch_nodes)
             .filter(|s| !s.is_null())
         {
             // Large batch: use cached prepared statement with 64 placeholders
             let mut all_nodes = Vec::with_capacity(unvisited_neighbors.len());
-            for chunk in unvisited_neighbors.chunks(64) {
+            for chunk in unvisited_neighbors.chunks(NODES_PER_BATCH) {
                 unsafe {
-                    let nodes = storage::fetch_nodes_batch_cached(stmt, 64, chunk)?;
+                    let nodes = storage::fetch_nodes_batch_cached(stmt, NODES_PER_BATCH, chunk)?;
                     all_nodes.extend(nodes);
                 }
             }
             all_nodes
         } else {
             // Slow path: dynamic SQL (fallback for tests without cache)
-            storage::fetch_nodes_batch(
-                ctx.db,
-                ctx.table_name,
-                ctx.column_name,
-                &unvisited_neighbors,
-            )?
+            storage::fetch_nodes_batch(ctx.db, ctx.tables, &unvisited_neighbors)?
         };
 
         for neighbor_node in neighbor_nodes {
@@ -564,27 +518,21 @@ mod tests {
     use super::*;
     use crate::distance::DistanceMetric;
     use crate::shadow;
+
+    fn test_index() -> IndexTables {
+        IndexTables::new("main", "test_table", "embedding")
+    }
     use crate::vector::VectorType;
 
     #[test]
     fn test_search_empty_index() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         let metadata = HnswMetadata::new(3, VectorType::Float32, DistanceMetric::L2);
 
         let query = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]; // [1.0, 2.0, 3.0]
-        let results = search_hnsw(
-            &db,
-            &metadata,
-            "test_table",
-            "embedding",
-            &query,
-            5,
-            None,
-            None,
-        )
-        .unwrap();
+        let results = search_hnsw(&db, &metadata, &test_index(), &query, 5, None, None).unwrap();
 
         assert_eq!(results.len(), 0, "Empty index should return no results");
     }
@@ -592,7 +540,7 @@ mod tests {
     #[test]
     fn test_search_single_node() {
         let db = Connection::open_in_memory().unwrap();
-        shadow::create_hnsw_shadow_tables(&db, "test_table", "embedding").unwrap();
+        shadow::create_index_tables(&db, &test_index()).unwrap();
 
         // Create metadata with one node as entry point
         let mut metadata = HnswMetadata::new(3, VectorType::Float32, DistanceMetric::L2);
@@ -602,21 +550,11 @@ mod tests {
 
         // Insert the node
         let vector = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]; // [1.0, 2.0, 3.0]
-        storage::insert_node(&db, "test_table", "embedding", 1, 0, &vector, None).unwrap();
+        storage::insert_node(&db, &test_index(), 1, 0, &vector, None).unwrap();
 
         // Search for it
         let query = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]; // Same vector
-        let results = search_hnsw(
-            &db,
-            &metadata,
-            "test_table",
-            "embedding",
-            &query,
-            1,
-            None,
-            None,
-        )
-        .unwrap();
+        let results = search_hnsw(&db, &metadata, &test_index(), &query, 1, None, None).unwrap();
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 1);
