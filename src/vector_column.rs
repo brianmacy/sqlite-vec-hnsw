@@ -395,8 +395,9 @@ impl Index {
     /// Undo changes for a row since `before`.
     pub fn restore(&self, db: &Connection, rowid: i64, before: &Before) -> Result<()> {
         storage::remove_node(db, &self.tables, rowid)?;
-        for (&(from, level), links) in self.old_links.borrow().iter() {
-            // The ones to this row are part of `before`
+        let old_links = self.old_links.borrow();
+        // The links from and to this row are part of `before`
+        for (&(from, level), links) in old_links.iter().filter(|((from, _), _)| *from != rowid) {
             let links: Vec<_> = links
                 .iter()
                 .copied()

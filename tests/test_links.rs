@@ -81,16 +81,35 @@ fn more_identical_vectors_than_links_do_not_cut_others_off() {
 /// the rows around it gave up links for it.
 #[test]
 fn an_insert_that_fails_gives_other_rows_their_links_back() {
+    failed_inserts_change_no_links("M=2", random_vector);
+}
+
+/// Then the new row can also get links that others had.
+#[test]
+fn an_insert_that_fails_among_equal_distances_changes_no_links() {
+    failed_inserts_change_no_links("M=8, distance=l2", |rng| {
+        let vector: [f32; 8] = std::array::from_fn(|i| match i {
+            0 | 1 => rng.random_range(0..4) as f32,
+            _ => 0.0,
+        });
+        floats(&vector)
+    });
+}
+
+fn failed_inserts_change_no_links(options: &str, new_vector: fn(&mut StdRng) -> Vec<u8>) {
     let mut rng = StdRng::seed_from_u64(3);
-    let db = table("v float[8] hnsw(M=2), w float[8] hnsw(M=2)");
+    let db = table(&format!(
+        "v float[8] hnsw({options}), w float[8] hnsw({options})"
+    ));
     let write = |sql: &str, rowid: i64, rng: &mut StdRng| {
-        let vector = random_vector(rng);
+        let vector = new_vector(rng);
         db.execute(sql, params![rowid, vector, vector])
     };
     const INSERT: &str = "INSERT INTO t (rowid, v, w) VALUES (?, ?, ?)";
     const REPLACE: &str = "INSERT OR REPLACE INTO t (rowid, v, w) VALUES (?, ?, ?)";
-    for rowid in 1..=200 {
-        write(INSERT, rowid, &mut rng).unwrap();
+    // Every other rowid, so that new ones come between them
+    for rowid in 1..=300 {
+        write(INSERT, 2 * rowid, &mut rng).unwrap();
     }
     db.execute_batch("UPDATE t_w_hnsw_nodes SET vector = x'00'")
         .unwrap();
@@ -106,8 +125,8 @@ fn an_insert_that_fails_gives_other_rows_their_links_back() {
     };
     let before = links();
     db.execute_batch("BEGIN").unwrap();
-    for (sql, first) in [(INSERT, 1000), (REPLACE, 1)] {
-        for rowid in first..first + 50 {
+    for (sql, first) in [(INSERT, 101), (REPLACE, 100)] {
+        for rowid in (first..first + 200).step_by(2) {
             write(sql, rowid, &mut rng).expect_err("the second index is damaged");
             assert!(links() == before, "{sql}: row {rowid}");
         }

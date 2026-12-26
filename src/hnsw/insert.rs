@@ -409,8 +409,8 @@ fn hand_over(graph: &Graph, level: i32, dropped: &[Dropped], max_connections: us
 
 /// Shorter links come first. Of links with the same length, those between rowids with the most leading bits in common.
 ///
-/// Both ends of a link agree on this order. It links any number of
-/// identical vectors with about one link per binary digit of it, which leaves room for links to others.
+/// Both ends of a link agree on this order. It links identical vectors with about one link per binary digit of their
+/// number, which leaves room for links to others unless a node can have very few.
 fn link_order(distance: f32, a: i64, b: i64) -> (f32, u64) {
     (distance, (a ^ b) as u64)
 }
