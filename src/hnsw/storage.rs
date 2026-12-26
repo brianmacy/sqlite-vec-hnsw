@@ -9,6 +9,7 @@
 
 use crate::connection_ext::step_error;
 use crate::error::{Error, Result, is_missing_table};
+use crate::hnsw::statements::{HnswStmtCache, NODES_PER_BATCH};
 use crate::sql_name::IndexTables;
 use crate::vtab::StmtHandleGuard;
 use rusqlite::{Connection, OptionalExtension, ffi};
@@ -327,7 +328,7 @@ pub fn insert_edge(
 
 /// Insert multiple edges in a single batch operation
 /// Uses multi-row INSERT for efficiency: INSERT INTO edges VALUES (?,?,?,?),(?,?,?,?),...
-/// Now includes distance for O(1) prune operations
+/// With the distance, so that pruning does not compute it again
 pub fn insert_edges_batch(db: &Connection, tables: &IndexTables, edges: &[Edge]) -> Result<()> {
     if edges.is_empty() {
         return Ok(());
@@ -358,6 +359,36 @@ pub fn insert_edges_batch(db: &Connection, tables: &IndexTables, edges: &[Edge])
     }
 
     Ok(())
+}
+
+/// Fetch nodes with the prepared statements if there are any. Nodes that do not exist are left out.
+pub(crate) fn fetch_nodes(
+    db: &Connection,
+    tables: &IndexTables,
+    rowids: &[i64],
+    stmt_cache: Option<&HnswStmtCache>,
+) -> Result<Vec<HnswNode>> {
+    // One by one is cheaper for a few: the batch statement binds all of its parameters
+    const MOST_ONE_BY_ONE: usize = 4;
+    if rowids.len() <= MOST_ONE_BY_ONE {
+        let stmt = stmt_cache.map(|c| c.get_node_data);
+        return rowids
+            .iter()
+            .filter_map(|&rowid| fetch_node_data(db, tables, rowid, stmt).transpose())
+            .collect();
+    }
+    let Some(stmt) = stmt_cache
+        .map(|c| c.batch_fetch_nodes)
+        .filter(|s| !s.is_null())
+    else {
+        return fetch_nodes_batch(db, tables, rowids);
+    };
+    let mut nodes = Vec::with_capacity(rowids.len());
+    for chunk in rowids.chunks(NODES_PER_BATCH) {
+        // SAFETY: the cache keeps the statement alive, and it has NODES_PER_BATCH parameters
+        nodes.extend(unsafe { fetch_nodes_batch_cached(stmt, NODES_PER_BATCH, chunk)? });
+    }
+    Ok(nodes)
 }
 
 /// Fetch multiple nodes in a single batch operation
@@ -622,6 +653,28 @@ pub(crate) fn fetch_edges(db: &Connection, tables: &IndexTables, rowid: i64) -> 
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
     Ok(edges.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Give a node these links on a level, instead of the ones it has.
+pub(crate) fn replace_links(
+    db: &Connection,
+    tables: &IndexTables,
+    rowid: i64,
+    level: i32,
+    links: &[(i64, f32)],
+) -> Result<()> {
+    db.execute(
+        &format!(
+            "DELETE FROM {} WHERE from_rowid = ? AND level = ?",
+            tables.edges
+        ),
+        [rowid, level as i64],
+    )?;
+    let edges: Vec<Edge> = links
+        .iter()
+        .map(|&(to, distance)| (rowid, to, level, distance))
+        .collect();
+    insert_edges_batch(db, tables, &edges)
 }
 
 /// Take a row out of an index: its node, all links from and to it, and its place as the row where searches start.

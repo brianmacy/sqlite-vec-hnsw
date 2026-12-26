@@ -10,6 +10,7 @@ use crate::sql_name::{IndexTables, qualified};
 use crate::vector::{IndexQuantization, Vector, VectorRef, VectorType};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, ToSql};
+use std::cell::RefCell;
 
 /// What indexes have always been created with. It is not the 1/ln(M) of `HnswParams`, but close to it for the default M.
 const LEVEL_FACTOR: f64 = 0.28768207245178085;
@@ -349,6 +350,8 @@ pub(crate) struct Index {
     /// As declared, if at all
     pub m: Option<i32>,
     pub ef_construction: Option<i32>,
+    /// Links of other rows that the last change changed, as they were before it
+    pub old_links: RefCell<insert::OldLinks>,
 }
 
 /// What a write to a row does to an index.
@@ -392,6 +395,16 @@ impl Index {
     /// Undo changes for a row since `before`.
     pub fn restore(&self, db: &Connection, rowid: i64, before: &Before) -> Result<()> {
         storage::remove_node(db, &self.tables, rowid)?;
+        let old_links = self.old_links.borrow();
+        // The links from and to this row are part of `before`
+        for (&(from, level), links) in old_links.iter().filter(|((from, _), _)| *from != rowid) {
+            let links: Vec<_> = links
+                .iter()
+                .copied()
+                .filter(|&(to, _)| to != rowid)
+                .collect();
+            storage::replace_links(db, &self.tables, from, level, &links)?;
+        }
         if let Some((node, edges)) = &before.entry {
             storage::insert_node(db, &self.tables, rowid, node.level, &node.vector, None)?;
             storage::insert_edges_batch(db, &self.tables, edges)?;
@@ -404,16 +417,28 @@ impl Index {
 
     /// Make a change for a row, whatever the index holds about it now.
     pub fn apply(&mut self, db: &Connection, rowid: i64, change: &mut IndexChange) -> Result<()> {
+        self.old_links.borrow_mut().clear();
         match change {
-            IndexChange::Remove => storage::remove_node(db, &self.tables, rowid),
+            IndexChange::Remove => self.remove(db, rowid),
             IndexChange::Put { settings, vector } => {
                 // Adding it again would only cost time, and could move it to another level
                 if storage::has_node(db, &self.tables, rowid, vector.as_bytes())? {
                     return Ok(());
                 }
-                storage::remove_node(db, &self.tables, rowid)?;
-                self.put(db, rowid, settings, vector)
+                self.remove(db, rowid)?;
+                self.add(db, rowid, settings, vector)
             }
+        }
+    }
+
+    /// Take a row out, whether the index has it or not.
+    fn remove(&self, db: &Connection, rowid: i64) -> Result<()> {
+        let settings = HnswMetadata::load_unchecked(db, &self.tables);
+        match insert::unless_damaged(settings)?.flatten() {
+            Some(settings) => {
+                insert::remove_index_vector(db, &settings, &self.tables, rowid, &self.old_links)
+            }
+            None => storage::remove_node(db, &self.tables, rowid),
         }
     }
 
@@ -425,9 +450,28 @@ impl Index {
         settings: &mut HnswMetadata,
         vector: &Vector,
     ) -> Result<()> {
+        self.old_links.borrow_mut().clear();
+        self.add(db, rowid, settings, vector)
+    }
+
+    fn add(
+        &mut self,
+        db: &Connection,
+        rowid: i64,
+        settings: &mut HnswMetadata,
+        vector: &Vector,
+    ) -> Result<()> {
         // SAFETY: always this connection and these tables
         unsafe { self.statements.prepare(db, &self.tables)? };
         let statements = Some(&self.statements);
-        insert::insert_index_vector(db, settings, &self.tables, rowid, vector, statements)
+        insert::insert_index_vector(
+            db,
+            settings,
+            &self.tables,
+            rowid,
+            vector,
+            statements,
+            Some(&self.old_links),
+        )
     }
 }

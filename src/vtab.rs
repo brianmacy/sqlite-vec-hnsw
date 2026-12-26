@@ -454,6 +454,7 @@ fn vector_column(column: &ColumnDef, schema: &str, table: &str) -> Option<Vector
             statements: HnswStmtCache::default(),
             quantization: *index_quantization,
             m: hnsw_params.m,
+            old_links: Default::default(),
             ef_construction: hnsw_params.ef_construction,
         }),
     })

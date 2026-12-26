@@ -28,10 +28,6 @@ pub struct HnswParams {
     pub max_level: i32,
     /// Level generation factor for exponential decay (1/ln(M))
     pub level_factor: f64,
-    /// Use simple pruning (just keep closest) instead of RNG heuristic
-    /// RNG heuristic is O(n²) and dominates insert time for large M
-    /// Setting this to true gives ~2x faster inserts with minimal recall impact
-    pub simple_prune: bool,
 }
 
 impl Default for HnswParams {
@@ -43,7 +39,6 @@ impl Default for HnswParams {
             ef_search: 200,
             max_level: 16,
             level_factor: 1.0 / (32.0_f64).ln(),
-            simple_prune: true, // Default to fast pruning
         }
     }
 }
@@ -290,7 +285,6 @@ impl HnswMetadata {
                         ef_search: row.get(3)?,
                         max_level: row.get(4)?,
                         level_factor: row.get(5)?,
-                        simple_prune: true, // Default to fast pruning
                     },
                     entry_point_rowid: row.get(6)?,
                     entry_point_level: row.get(7)?,

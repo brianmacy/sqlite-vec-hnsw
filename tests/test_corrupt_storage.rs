@@ -1,5 +1,9 @@
 //! A damaged or crafted database file must give an error, never a crash, a hang or a huge allocation.
 
+mod common;
+
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use rusqlite::{Connection, Result};
 use sqlite_vec_hnsw::init;
 
@@ -352,4 +356,49 @@ fn rebuild_while_another_statement_reads() {
         .count();
     assert_eq!(rebuilt, 3);
     assert_eq!(search(&db, &query()).unwrap().len(), 3);
+}
+
+/// 200 rows in many directions with few links, so that nodes have more than allowed after they take over those of a
+/// deleted one.
+fn few_links() -> Connection {
+    let db = common::table("v float[8] hnsw(M=2)");
+    let mut rng = StdRng::seed_from_u64(5);
+    for rowid in 1..=200 {
+        let vector: [f32; 8] = std::array::from_fn(|_| rng.random_range(-1.0..1.0));
+        db.execute(
+            "INSERT INTO t (rowid, v) VALUES (?, ?)",
+            rusqlite::params![rowid, common::floats(&vector)],
+        )
+        .unwrap();
+    }
+    db
+}
+
+/// Deleting is how to get rid of a damaged row, so it cannot depend on what is around the row that goes.
+#[test]
+fn rows_can_be_deleted_from_a_damaged_index() {
+    for damage in [
+        "UPDATE t_v_hnsw_nodes SET vector = substr(vector, 1, 5) WHERE rowid % 10 = 5",
+        "UPDATE t_v_hnsw_nodes SET vector = NULL WHERE rowid % 10 = 5",
+        "UPDATE t_v_hnsw_nodes SET vector = 'text' WHERE rowid % 10 = 5",
+        "UPDATE t_v_hnsw_edges SET distance = 'text' WHERE from_rowid % 10 = 5",
+        "UPDATE t_v_hnsw_meta SET dimensions = 'text'",
+        "UPDATE t_v_hnsw_meta SET dimensions = -1",
+        "UPDATE t_v_hnsw_meta SET m = -1, max_m0 = -1",
+        "UPDATE t_v_hnsw_meta SET m = 2147483647, max_m0 = 2147483647",
+        "UPDATE t_v_hnsw_meta SET m = 0, max_m0 = 0",
+        "DELETE FROM t_v_hnsw_meta",
+        "DROP TABLE t_v_hnsw_meta",
+        "DROP TABLE t_v_hnsw_nodes",
+        "DROP TABLE t_v_hnsw_edges",
+    ] {
+        let db = few_links();
+        db.execute_batch(damage).unwrap();
+        for rowid in 1..=200 {
+            db.execute("DELETE FROM t WHERE rowid = ?", [rowid])
+                .unwrap_or_else(|error| panic!("{damage}, row {rowid}: {error}"));
+        }
+        let rows: i64 = common::one(&db, "SELECT count(*) FROM t_data");
+        assert_eq!(rows, 0, "{damage}");
+    }
 }
