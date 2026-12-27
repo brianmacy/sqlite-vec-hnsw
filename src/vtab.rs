@@ -733,7 +733,7 @@ impl Vec0Tab {
             self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)?;
         if let Some((_, key)) = self.key {
             shadow::create_key_index(conn, schema, table, key)?;
-            self.key_indexed = true;
+            self.key_indexed = shadow::has_key_index(conn, schema, table)?;
         }
         Ok(count)
     }
@@ -978,6 +978,8 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 ColumnType::Vector { .. } => sql.push_str(" BLOB"),
                 ColumnType::PartitionKey => sql.push_str(" INTEGER"),
                 ColumnType::Auxiliary => sql.push_str(" TEXT"),
+                // The type decides how SQLite compares: for a key, as the index on it does
+                ColumnType::Metadata if col.is_key => sql.push_str(" INTEGER"),
                 ColumnType::Metadata => sql.push_str(" TEXT"),
             }
         }
@@ -1072,8 +1074,10 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 }
                 match self.key {
                     _ if constraint.column() == -1 => point_constraint = Some((i, ROWID)),
+                    // Without its index, each value of an IN list would read the whole table
                     Some((position, slot))
-                        if constraint.column() as usize == position
+                        if self.key_indexed
+                            && constraint.column() as usize == position
                             && point_constraint.is_none() =>
                     {
                         point_constraint = Some((i, slot as c_int));
@@ -1108,10 +1112,9 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
 
         // One row, by rowid or by the declared key. SQLite still compares the value itself (no omit)
         if let Some((constraint, column)) = point_constraint {
-            let fast = column == ROWID || self.key_indexed;
             info.set_idx_str("2");
             info.set_idx_num(column);
-            info.set_estimated_cost(if fast { 10.0 } else { 500_000.0 });
+            info.set_estimated_cost(10.0);
             info.set_estimated_rows(1);
             info.constraint_usage(constraint).set_argv_index(1);
             return Ok(());
@@ -1201,7 +1204,8 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             }
             if let Some((_, key)) = vtab.key {
                 shadow::create_key_index(&conn, &vtab.schema_name, &vtab.table_name, key)?;
-                vtab.key_indexed = true;
+                vtab.key_indexed =
+                    shadow::has_key_index(&conn, &vtab.schema_name, &vtab.table_name)?;
             }
         }
 
@@ -1444,14 +1448,16 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
                     ROWID => "rowid".to_string(),
                     slot => format!("col{slot:02}"),
                 };
-                let value = ToSqlOutput::Borrowed(args.iter().next().unwrap_or(ValueRef::Null));
-                self.rowids = shadow::rowids_where(
-                    &vtab.connection()?,
-                    &vtab.schema_name,
-                    &vtab.table_name,
-                    &column,
-                    &value,
-                )?;
+                let (schema, table) = (&vtab.schema_name, &vtab.table_name);
+                let conn = vtab.connection()?;
+                self.rowids = match args.iter().next() {
+                    Some(value @ (ValueRef::Integer(_) | ValueRef::Real(_))) => {
+                        let value = ToSqlOutput::Borrowed(value);
+                        shadow::rowids_where(&conn, schema, table, &column, &value)?
+                    }
+                    // The comparison can have a collation, which is not known here. SQLite does it, on all rows
+                    _ => shadow::get_all_rowids(&conn, schema, table)?,
+                };
                 self.distances.clear();
                 self.current_index = 0;
             }

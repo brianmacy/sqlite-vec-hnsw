@@ -680,9 +680,11 @@ pub(crate) fn replace_links(
 /// Take a row out of an index: its node, all links from and to it, and its place as the row where searches start.
 ///
 /// Also works when the row has no node, on an index with damaged settings, and when tables of the index are missing, so
-/// that rows can always be deleted. `links` are those of the row, when they are known: finding the ones to it reads the
-/// whole table, because an index for them would slow every insert down. The first statement writes: SQLite undoes the whole transaction when that is
+/// that rows can always be deleted. The first statement writes: SQLite undoes the whole transaction when that is
 /// interrupted, but not when a read is.
+///
+/// `links` are those of the row, when they are known. Finding the ones to it reads the whole table, because an index for
+/// them would slow every insert down.
 pub(crate) fn remove_node(
     db: &Connection,
     tables: &IndexTables,

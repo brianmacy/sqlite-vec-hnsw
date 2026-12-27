@@ -147,10 +147,15 @@ pub(crate) fn create_key_index(
 /// Whether the declared key has its index. Tables of older versions have none.
 pub(crate) fn has_key_index(db: &Connection, schema: &str, table_name: &str) -> Result<bool> {
     let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM {} WHERE type = 'index' AND name = ? COLLATE NOCASE)",
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE type = 'index' \
+         AND name = ? COLLATE NOCASE AND tbl_name = ? COLLATE NOCASE)",
         qualified(schema, "sqlite_master")
     );
-    Ok(db.query_row(&sql, [key_index(table_name)], |row| row.get(0))?)
+    Ok(db.query_row(
+        &sql,
+        [key_index(table_name), format!("{table_name}_data")],
+        |row| row.get(0),
+    )?)
 }
 
 /// The rows with a value in a column of the _data table.
