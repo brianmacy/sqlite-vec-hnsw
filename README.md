@@ -469,6 +469,10 @@ cargo run --example similarity_search
 - Partition keys and metadata filtering: Not yet implemented
 - `ALTER TABLE ... RENAME` does not rename the tables behind a vec0 table, which then no longer works. Rename it back to
   recover it.
+- Only `INTEGER PRIMARY KEY` makes a column a key. Other key types, and other constraints, are ignored. NULL keys are
+  allowed, more than once. A table made by an older version gets its key when `vec_rebuild_hnsw` is run on it,
+  which needs a column with `hnsw()`. Rows that already share a key stay.
+- Deleting a row from an index takes longer as the index grows: finding the links to the row reads all links.
 - `hnsw()` works on `float` and `int8` columns, not on `bit` columns. `M` must be at least 2.
 - Vectors with a NaN or infinite value are stored, but are not in an HNSW index.
 

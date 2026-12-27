@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A column declared `INTEGER PRIMARY KEY` is a key. Looking a row up by it, or by its rowid, read the whole table. A
+  second row with the same key is refused, also by `INSERT OR REPLACE`, which only replaces the row with its rowid.
+  **Existing tables** accept duplicates, and look keys up as before, until `vec_rebuild_hnsw` adds the index on the key.
+- Such a key compares as a number, as in ordinary tables, also in existing tables. It compared as text: `id < '9'` found
+  107, `id = 7.0` found nothing, and neither did a join to a TEXT column. `CREATE TABLE ... AS SELECT` now stores
+  integers.
+- Deleting a row, or changing its vector, reads the links of the index once instead of twice.
 - Searches of an index find rows that they missed. When a row had too many links the index kept the closest ones only,
   which cut groups of similar vectors off: on 20,000 embeddings of real names, a search found 90 to 95% of the 10 nearest
   rows, and for some queries none. It now finds 99%. **Run `vec_rebuild_hnsw` on existing indexes:** the links they lost

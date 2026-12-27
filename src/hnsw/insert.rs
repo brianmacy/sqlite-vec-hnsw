@@ -167,8 +167,9 @@ pub(crate) fn remove_index_vector(
     rowid: i64,
     old_links: &RefCell<OldLinks>,
 ) -> Result<()> {
-    let links = unless_damaged(storage::fetch_edges(db, tables, rowid))?.unwrap_or_default();
-    storage::remove_node(db, tables, rowid)?;
+    let links = unless_damaged(storage::fetch_edges(db, tables, rowid))?;
+    storage::remove_node(db, tables, rowid, links.as_deref())?;
+    let links = links.unwrap_or_default();
     let graph = Graph {
         db,
         metadata,

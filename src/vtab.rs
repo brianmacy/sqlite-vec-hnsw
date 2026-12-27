@@ -285,6 +285,8 @@ struct ColumnDef {
     col_type: ColumnType,
     /// The SQL type for non-vector columns (INTEGER, TEXT, REAL, BLOB)
     sql_type: String,
+    /// Declared INTEGER PRIMARY KEY
+    is_key: bool,
 }
 
 /// Custom HNSW parameters for a vector column
@@ -352,6 +354,20 @@ pub struct Vec0Tab {
     db: *mut ffi::sqlite3, // Raw database handle for operations
     /// The vector columns, in the order of their `vecNN` columns in the _data table
     vectors: Vec<VectorColumn>,
+    /// The declared key: its position in the table, and its `colNN` in the _data table
+    key: Option<(usize, usize)>,
+    /// Whether the key has an index. Without one, looking for a duplicate would read the whole table for each write
+    key_indexed: bool,
+}
+
+/// Whether a column type is INTEGER PRIMARY KEY. Lookups by other keys would need the comparison rules of their type.
+fn is_integer_key(type_words: &[&str]) -> bool {
+    let key = ["INTEGER", "PRIMARY", "KEY"];
+    type_words.len() >= key.len()
+        && type_words
+            .iter()
+            .zip(key)
+            .all(|(word, expected)| word.eq_ignore_ascii_case(expected))
 }
 
 /// Normalize SQL type specification to standard SQLite types
@@ -534,6 +550,31 @@ impl Vec0Tab {
         Ok(row)
     }
 
+    /// Refuse a key that another row has.
+    fn check_key(&self, conn: &Connection, rowid: i64, row: &NewRow<'_>) -> rusqlite::Result<()> {
+        let Some((position, slot)) = self.key.filter(|_| self.key_indexed) else {
+            return Ok(());
+        };
+        let Some(Some(value)) = row.columns.get(slot) else {
+            return Ok(());
+        };
+        let found = shadow::rowids_where(
+            conn,
+            &self.schema_name,
+            &self.table_name,
+            &format!("col{slot:02}"),
+            value,
+        )?;
+        if found.iter().all(|&other| other == rowid) {
+            return Ok(());
+        }
+        let (table, column) = (&self.table_name, &self.columns[position].name);
+        Err(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+            Some(format!("UNIQUE constraint failed: {table}.{column}")),
+        ))
+    }
+
     /// What the vectors of a row do to the indexes, one entry per vector column.
     fn plan(&self, conn: &Connection, row: &NewRow<'_>) -> Result<Vec<Option<IndexChange>>> {
         self.vectors
@@ -688,7 +729,13 @@ impl Vec0Tab {
             table,
             slot,
         };
-        self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)
+        let count =
+            self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)?;
+        if let Some((_, key)) = self.key {
+            shadow::create_key_index(conn, schema, table, key)?;
+            self.key_indexed = shadow::has_key_index(conn, schema, table)?;
+        }
+        Ok(count)
     }
 
     /// The tables behind this one that are in its database, with those of older versions.
@@ -859,12 +906,14 @@ impl Vec0Tab {
                             hnsw_params,
                         },
                         sql_type: "BLOB".to_string(),
+                        is_key: false,
                     });
                 } else if type_spec.to_uppercase().contains("PARTITION") {
                     columns.push(ColumnDef {
                         name,
                         col_type: ColumnType::PartitionKey,
                         sql_type: "INTEGER".to_string(),
+                        is_key: false,
                     });
                 } else if parts.iter().any(|p| p.to_uppercase().starts_with('+')) {
                     // Auxiliary column - parse the SQL type
@@ -873,6 +922,7 @@ impl Vec0Tab {
                         name: name.trim_start_matches('+').to_string(),
                         col_type: ColumnType::Auxiliary,
                         sql_type,
+                        is_key: false,
                     });
                 } else {
                     // Metadata column - parse the SQL type
@@ -881,6 +931,7 @@ impl Vec0Tab {
                         name,
                         col_type: ColumnType::Metadata,
                         sql_type,
+                        is_key: is_integer_key(&parts[1..]),
                     });
                 }
             } else {
@@ -889,6 +940,7 @@ impl Vec0Tab {
                     name,
                     col_type: ColumnType::Metadata,
                     sql_type: "TEXT".to_string(),
+                    is_key: false,
                 });
             }
         }
@@ -926,6 +978,8 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 ColumnType::Vector { .. } => sql.push_str(" BLOB"),
                 ColumnType::PartitionKey => sql.push_str(" INTEGER"),
                 ColumnType::Auxiliary => sql.push_str(" TEXT"),
+                // The type decides how SQLite compares: for a key, as the index on it does
+                ColumnType::Metadata if col.is_key => sql.push_str(" INTEGER"),
                 ColumnType::Metadata => sql.push_str(" TEXT"),
             }
         }
@@ -957,6 +1011,15 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             .filter_map(|column| vector_column(column, &schema_name, &table_name))
             .collect();
         db.config(VTabConfig::ConstraintSupport)?;
+        let stored =
+            |c: &&ColumnDef| matches!(c.col_type, ColumnType::Metadata | ColumnType::Auxiliary);
+        let key = columns.iter().position(|column| column.is_key);
+        let key = key.map(|at| (at, columns[..at].iter().filter(stored).count()));
+        let key_indexed = key.is_some() && {
+            // SAFETY: db_handle is valid here; the connection made from it does not own it
+            let conn = unsafe { Connection::from_handle(db_handle)? };
+            shadow::has_key_index(&conn, &schema_name, &table_name)?
+        };
 
         Ok((
             sql,
@@ -968,6 +1031,8 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 index_type,
                 db: db_handle,
                 vectors,
+                key,
+                key_indexed,
             },
         ))
     }
@@ -977,6 +1042,7 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
 
         let mut match_constraint = None;
         let mut k_constraint = None;
+        let mut point_constraint = None;
 
         // Scan constraints looking for MATCH and k operators
         for (i, constraint) in info.constraints().enumerate() {
@@ -1006,6 +1072,18 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
                 if constraint.column() as usize == k_column_idx {
                     k_constraint = Some(i);
                 }
+                match self.key {
+                    _ if constraint.column() == -1 => point_constraint = Some((i, ROWID)),
+                    // Without its index, each value of an IN list would read the whole table
+                    Some((position, slot))
+                        if self.key_indexed
+                            && constraint.column() as usize == position
+                            && point_constraint.is_none() =>
+                    {
+                        point_constraint = Some((i, slot as c_int));
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1032,6 +1110,16 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             return Ok(());
         }
 
+        // One row, by rowid or by the declared key. SQLite still compares the value itself (no omit)
+        if let Some((constraint, column)) = point_constraint {
+            info.set_idx_str("2");
+            info.set_idx_num(column);
+            info.set_estimated_cost(10.0);
+            info.set_estimated_rows(1);
+            info.constraint_usage(constraint).set_argv_index(1);
+            return Ok(());
+        }
+
         // Default: full scan
         info.set_idx_str("1"); // FullScan query plan
         info.set_estimated_cost(1000000.0);
@@ -1053,7 +1141,7 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
         args: &[&[u8]],
     ) -> rusqlite::Result<(String, Self)> {
         // First, parse arguments and create the base virtual table
-        let (sql, vtab) = Self::connect(db, aux, args)?;
+        let (sql, mut vtab) = Self::connect(db, aux, args)?;
         vtab.columns.iter().try_for_each(check_new_column)?;
 
         // Create shadow tables using raw FFI
@@ -1113,6 +1201,11 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             for column in vtab.vectors.iter().filter(|column| column.index.is_some()) {
                 warn_about_page_size(db_handle, &vtab.table_name, column);
                 column.create_index(&conn)?;
+            }
+            if let Some((_, key)) = vtab.key {
+                shadow::create_key_index(&conn, &vtab.schema_name, &vtab.table_name, key)?;
+                vtab.key_indexed =
+                    shadow::has_key_index(&conn, &vtab.schema_name, &vtab.table_name)?;
             }
         }
 
@@ -1181,6 +1274,7 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
             Some(rowid) => rowid,
             None => shadow::next_rowid(&conn, &schema, &table)?,
         };
+        self.check_key(&conn, rowid, &row)?;
 
         // SAFETY: called for a write to this table, as it must be
         let mode = unsafe { ffi::sqlite3_vtab_on_conflict(self.db) };
@@ -1235,6 +1329,7 @@ impl<'vtab> UpdateVTab<'vtab> for Vec0Tab {
         let conn = self.connection()?;
         let reliable = tells_unchanged_columns();
         let row = self.new_row(args, |argument| reliable && args.no_change(argument))?;
+        self.check_key(&conn, rowid, &row)?;
         let changes = self.plan(&conn, &row)?;
         let (vectors, columns) = (row.vectors(), &row.columns);
         shadow::update_row(
@@ -1348,8 +1443,25 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
                 self.distances = results.iter().map(|(_, dist)| *dist).collect();
                 self.current_index = 0;
             }
-            _ => {
-                // Full scan or other query types
+            QueryPlan::Point => {
+                let column = match idx_num {
+                    ROWID => "rowid".to_string(),
+                    slot => format!("col{slot:02}"),
+                };
+                let (schema, table) = (&vtab.schema_name, &vtab.table_name);
+                let conn = vtab.connection()?;
+                self.rowids = match args.iter().next() {
+                    Some(value @ (ValueRef::Integer(_) | ValueRef::Real(_))) => {
+                        let value = ToSqlOutput::Borrowed(value);
+                        shadow::rowids_where(&conn, schema, table, &column, &value)?
+                    }
+                    // The comparison can have a collation, which is not known here. SQLite does it, on all rows
+                    _ => shadow::get_all_rowids(&conn, schema, table)?,
+                };
+                self.distances.clear();
+                self.current_index = 0;
+            }
+            QueryPlan::FullScan => {
                 // Get all rowids from shadow tables
                 let conn = vtab.connection()?;
                 let rowids = shadow::get_all_rowids(&conn, &vtab.schema_name, &vtab.table_name)?;
@@ -1414,12 +1526,15 @@ unsafe impl VTabCursor for Vec0TabCursor<'_> {
     }
 }
 
+/// The column of a point query that is by rowid. Others are the number of a `colNN`.
+const ROWID: c_int = -1;
+
 /// Query plan types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryPlan {
     /// Full table scan
     FullScan,
-    /// Point query by rowid
+    /// One row, by rowid or by the declared key
     Point,
     /// K-nearest neighbor search
     Knn,

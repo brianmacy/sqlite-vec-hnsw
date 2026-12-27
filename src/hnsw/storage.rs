@@ -682,14 +682,35 @@ pub(crate) fn replace_links(
 /// Also works when the row has no node, on an index with damaged settings, and when tables of the index are missing, so
 /// that rows can always be deleted. The first statement writes: SQLite undoes the whole transaction when that is
 /// interrupted, but not when a read is.
-pub(crate) fn remove_node(db: &Connection, tables: &IndexTables, rowid: i64) -> Result<()> {
+///
+/// `links` are those of the row, when they are known. Finding the ones to it reads the whole table, because an index for
+/// them would slow every insert down.
+pub(crate) fn remove_node(
+    db: &Connection,
+    tables: &IndexTables,
+    rowid: i64,
+    links: Option<&[Edge]>,
+) -> Result<()> {
     let IndexTables { meta, nodes, edges } = tables;
     let removed =
         unless_missing(db.execute(&format!("DELETE FROM {nodes} WHERE rowid = ?"), [rowid]))?;
-    unless_missing(db.execute(
-        &format!("DELETE FROM {edges} WHERE from_rowid = ?1 OR to_rowid = ?1"),
-        [rowid],
-    ))?;
+    match links {
+        Some([]) => {}
+        Some(links) => {
+            let mut delete = db.prepare(&format!(
+                "DELETE FROM {edges} WHERE from_rowid = ? AND level = ? AND to_rowid = ?"
+            ))?;
+            for (from, to, level, _) in links {
+                delete.execute([*from, i64::from(*level), *to])?;
+            }
+        }
+        None => {
+            unless_missing(db.execute(
+                &format!("DELETE FROM {edges} WHERE from_rowid = ?1 OR to_rowid = ?1"),
+                [rowid],
+            ))?;
+        }
+    }
     // Another row on the highest level takes the place of the one where searches start
     let next = |column: &str| {
         format!(
