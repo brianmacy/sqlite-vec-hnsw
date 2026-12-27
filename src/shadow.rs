@@ -124,6 +124,51 @@ fn create_index_tables_if(db: &Connection, tables: &IndexTables, condition: &str
     Ok(())
 }
 
+fn key_index(table_name: &str) -> String {
+    format!("{table_name}_data_key")
+}
+
+/// Create the index on the declared key, column `col{key}` of the _data table, if it is missing.
+///
+/// It is not UNIQUE: with `OR REPLACE`, SQLite would delete the other row here and leave its vectors in the indexes.
+pub(crate) fn create_key_index(
+    db: &Connection,
+    schema: &str,
+    table_name: &str,
+    key: usize,
+) -> Result<()> {
+    let index = qualified(schema, &key_index(table_name));
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS {index} ON \"{table_name}_data\" (col{key:02})"
+    ))?;
+    Ok(())
+}
+
+/// Whether the declared key has its index. Tables of older versions have none.
+pub(crate) fn has_key_index(db: &Connection, schema: &str, table_name: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE type = 'index' AND name = ? COLLATE NOCASE)",
+        qualified(schema, "sqlite_master")
+    );
+    Ok(db.query_row(&sql, [key_index(table_name)], |row| row.get(0))?)
+}
+
+/// The rows with a value in a column of the _data table.
+pub(crate) fn rowids_where(
+    db: &Connection,
+    schema: &str,
+    table_name: &str,
+    column: &str,
+    value: &dyn ToSql,
+) -> Result<Vec<i64>> {
+    let data = qualified(schema, &format!("{table_name}_data"));
+    let mut statement = db.prepare(&format!(
+        "SELECT rowid FROM {data} WHERE {column} = ? ORDER BY rowid"
+    ))?;
+    let rowids = statement.query_map([value], |row| row.get(0))?;
+    Ok(rowids.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Check if a table name is a shadow table for vec0
 pub fn is_shadow_table(name: &str) -> bool {
     const SHADOWS: &[&str] = &[
