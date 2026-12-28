@@ -738,30 +738,70 @@ impl Vec0Tab {
         Ok(count)
     }
 
-    /// The tables behind this one that are in its database, with those of older versions.
+    /// The tables behind this one that are in its database.
     fn existing_shadow_tables(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
-        let mut names: Vec<String> = ["data", "info", "chunks", "rowids", "auxiliary"]
-            .map(|part| format!("{}_{part}", self.table_name))
-            .into();
-        for i in 0..16 {
-            for part in ["vector_chunks", "metadatachunks", "metadatatext"] {
-                names.push(format!("{}_{part}{i:02}", self.table_name));
-            }
-        }
+        let mut parts: Vec<String> = ["data", "info"].map(String::from).into();
         for column in &self.columns {
             if matches!(column.col_type, ColumnType::Vector { .. }) {
                 for part in ["nodes", "edges", "meta"] {
-                    names.push(format!("{}_{}_hnsw_{part}", self.table_name, column.name));
+                    parts.push(format!("{}_hnsw_{part}", column.name));
                 }
             }
         }
-        let slots = vec!["?"; names.len()].join(",");
+        let mut tables = self.existing_tables(conn, &parts)?;
+        if !self.has_unified_storage(conn)? {
+            tables.extend(self.chunked_storage(conn)?);
+        }
+        Ok(tables)
+    }
+
+    /// Those of the tables `{table}_{part}` that exist. A virtual table is never storage.
+    fn existing_tables(
+        &self,
+        conn: &Connection,
+        parts: &[String],
+    ) -> rusqlite::Result<Vec<String>> {
+        let slots = vec!["?"; parts.len()].join(",");
+        let names = parts
+            .iter()
+            .map(|part| format!("{}_{part}", self.table_name));
         conn.prepare(&format!(
-            "SELECT name FROM {} WHERE type = 'table' AND name COLLATE NOCASE IN ({slots})",
+            "SELECT name FROM {} WHERE type = 'table' AND rootpage > 0 AND name COLLATE NOCASE IN ({slots})",
             qualified(&self.schema_name, "sqlite_master")
         ))?
         .query_map(rusqlite::params_from_iter(names), |row| row.get(0))?
         .collect()
+    }
+
+    fn has_unified_storage(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        let Some(info) = self.existing_tables(conn, &["info".into()])?.pop() else {
+            return Ok(false);
+        };
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE key = 'STORAGE_SCHEMA' AND value = 'unified')",
+                qualified(&self.schema_name, &info)
+            ),
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    /// The tables of versions before the unified storage. Their names are ordinary ones, such as `docs_chunks`, so they
+    /// only count when the two that such a version always made are there.
+    fn chunked_storage(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        let core = self.existing_tables(conn, &["chunks".into(), "rowids".into()])?;
+        if core.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut parts = vec!["auxiliary".to_string()];
+        for i in 0..16 {
+            for part in ["vector_chunks", "metadatachunks", "metadatatext"] {
+                parts.push(format!("{part}{i:02}"));
+            }
+        }
+        let others = self.existing_tables(conn, &parts)?;
+        Ok(core.into_iter().chain(others).collect())
     }
 
     fn parse_create_args(args: &[&str]) -> Result<(String, String, Vec<ColumnDef>, IndexType)> {

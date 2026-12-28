@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Such a key compares as a number, as in ordinary tables, also in existing tables. It compared as text: `id < '9'` found
   107, `id = 7.0` found nothing, and neither did a join to a TEXT column. `CREATE TABLE ... AS SELECT` now stores
   integers.
+- `DROP TABLE docs` no longer deletes other tables called `docs_chunks`, `docs_rowids`, `docs_auxiliary` and so on. Those
+  are names of the storage of old versions, and it did not check whether the table has such storage.
 - `ALTER TABLE ... RENAME TO` renames the tables behind a vec0 table too. They kept the old name, so that the renamed
   table could not be read or written. A table that an older version renamed works again when it is renamed back. A new
   name with a double quote is refused: such a table could not be renamed back or dropped.

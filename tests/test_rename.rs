@@ -182,3 +182,47 @@ fn a_table_that_an_older_version_renamed_can_be_renamed_back() {
     db.execute_batch("ALTER TABLE t RENAME TO u").unwrap();
     assert_works(&db, "u", 20);
 }
+
+/// Tables with the names that the storage of old versions had.
+fn with_neighbors(db: &Connection) {
+    create(db, "t_chunks");
+    for id in 1..=20 {
+        insert(db, "t_chunks", id).unwrap();
+    }
+    db.execute_batch(
+        "CREATE TABLE t_rowids (mine); CREATE TABLE t_auxiliary (mine); CREATE TABLE t_vector_chunks00 (mine)",
+    )
+    .unwrap();
+}
+
+fn assert_neighbors(db: &Connection) {
+    assert_works(db, "t_chunks", 20);
+    db.execute_batch("SELECT t_rowids.mine, t_auxiliary.mine, t_vector_chunks00.mine FROM t_rowids, t_auxiliary, t_vector_chunks00")
+        .unwrap();
+}
+
+#[test]
+fn a_rename_and_a_drop_leave_other_tables_alone() {
+    let db = filled();
+    with_neighbors(&db);
+    db.execute_batch("ALTER TABLE t RENAME TO u").unwrap();
+    assert_neighbors(&db);
+    db.execute_batch("ALTER TABLE u RENAME TO t; DROP TABLE t")
+        .unwrap();
+    assert_neighbors(&db);
+    assert_eq!(names_like(&db, "main", "t\\_v\\_%' ESCAPE '\\"), 0);
+}
+
+#[test]
+fn the_storage_of_an_old_version_goes_with_its_table() {
+    let db = filled();
+    db.execute_batch(
+        "DELETE FROM t_info WHERE key = 'STORAGE_SCHEMA';
+         CREATE TABLE t_chunks (a); CREATE TABLE t_rowids (a); CREATE TABLE t_vector_chunks00 (a);",
+    )
+    .unwrap();
+    db.execute_batch("ALTER TABLE t RENAME TO u").unwrap();
+    assert_eq!(names_like(&db, "main", "u%"), 12);
+    db.execute_batch("DROP TABLE u").unwrap();
+    assert_eq!(one::<i64>(&db, "SELECT count(*) FROM sqlite_master"), 0);
+}
