@@ -777,14 +777,25 @@ impl Vec0Tab {
         let Some(info) = self.existing_tables(conn, &["info".into()])?.pop() else {
             return Ok(false);
         };
-        conn.query_row(
+        let marked = conn.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM {} WHERE key = 'STORAGE_SCHEMA' AND value = 'unified')",
                 qualified(&self.schema_name, &info)
             ),
             [],
             |row| row.get(0),
-        )
+        );
+        match marked {
+            // Without these columns it is not marked. The table must still be possible to drop
+            Err(err)
+                if err
+                    .sqlite_error()
+                    .is_some_and(|e| e.extended_code == ffi::SQLITE_ERROR) =>
+            {
+                Ok(false)
+            }
+            marked => marked,
+        }
     }
 
     /// The tables of versions before the unified storage. Their names are ordinary ones, such as `docs_chunks`, so they
@@ -799,6 +810,9 @@ impl Vec0Tab {
             for part in ["vector_chunks", "metadatachunks", "metadatatext"] {
                 parts.push(format!("{part}{i:02}"));
             }
+        }
+        for column in &self.vectors {
+            parts.push(format!("{}_hnsw_levels", column.name));
         }
         let others = self.existing_tables(conn, &parts)?;
         Ok(core.into_iter().chain(others).collect())

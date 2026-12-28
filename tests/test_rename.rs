@@ -218,11 +218,27 @@ fn the_storage_of_an_old_version_goes_with_its_table() {
     let db = filled();
     db.execute_batch(
         "DELETE FROM t_info WHERE key = 'STORAGE_SCHEMA';
-         CREATE TABLE t_chunks (a); CREATE TABLE t_rowids (a); CREATE TABLE t_vector_chunks00 (a);",
+         CREATE TABLE t_chunks (a); CREATE TABLE t_rowids (a); CREATE TABLE t_vector_chunks00 (a);
+         CREATE TABLE t_v_hnsw_levels (a);",
     )
     .unwrap();
     db.execute_batch("ALTER TABLE t RENAME TO u").unwrap();
-    assert_eq!(names_like(&db, "main", "u%"), 12);
+    assert_eq!(names_like(&db, "main", "u%"), 13);
     db.execute_batch("DROP TABLE u").unwrap();
     assert_eq!(one::<i64>(&db, "SELECT count(*) FROM sqlite_master"), 0);
+}
+
+#[test]
+fn a_table_with_a_damaged_info_table_can_be_renamed_and_dropped() {
+    for damage in [
+        "DROP TABLE t_info",
+        "DROP TABLE t_info; CREATE TABLE t_info (x)",
+    ] {
+        let db = filled();
+        db.execute_batch(damage).unwrap();
+        db.execute_batch("ALTER TABLE t RENAME TO u").unwrap();
+        assert_works(&db, "u", 20);
+        db.execute_batch("DROP TABLE u").unwrap();
+        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM sqlite_master"), 0);
+    }
 }
