@@ -467,8 +467,10 @@ cargo run --example similarity_search
 - Maximum vector dimensions: Implementation-dependent (tested up to 768D)
 - HNSW is approximate: Does not guarantee exact KNN results (typically >95% recall)
 - Partition keys and metadata filtering: Not yet implemented
-- `ALTER TABLE ... RENAME` does not rename the tables behind a vec0 table, which then no longer works. Rename it back to
-  recover it.
+- A vec0 table that an older version renamed does not work, because the tables behind it kept the old name. Rename it back
+  to recover it; then it can be renamed.
+- `ALTER TABLE ... RENAME TO` is refused, and changes nothing, when a view reads a table behind the vec0 table, or when a
+  name it needs is in use, also by another index of the same table.
 - Only `INTEGER PRIMARY KEY` makes a column a key. Other key types, and other constraints, are ignored. NULL keys are
   allowed, more than once. A table made by an older version gets its key when `vec_rebuild_hnsw` is run on it,
   which needs a column with `hnsw()`. Rows that already share a key stay.

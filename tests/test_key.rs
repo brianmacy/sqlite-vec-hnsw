@@ -242,7 +242,7 @@ fn the_key_belongs_to_its_own_table() {
             .is_err()
     );
 
-    // An index of that name on another table is not the key's
+    // An index of that name on another table is not the key's, which gets another name
     let db = common::open();
     db.execute_batch(&format!(
         "CREATE TABLE x (a); CREATE INDEX t_data_key ON x (a); CREATE VIRTUAL TABLE t USING vec0({COLUMNS})"
@@ -250,5 +250,6 @@ fn the_key_belongs_to_its_own_table() {
     .unwrap();
     insert(&db, "INSERT", 1).unwrap();
     let by_key = plan(&db, "SELECT * FROM t WHERE id = 1");
-    assert!(by_key.ends_with(":1"), "{by_key}");
+    assert!(by_key.ends_with(":2"), "{by_key}");
+    assert_duplicate(insert(&db, "INSERT", 1));
 }

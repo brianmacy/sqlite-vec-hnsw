@@ -124,10 +124,6 @@ fn create_index_tables_if(db: &Connection, tables: &IndexTables, condition: &str
     Ok(())
 }
 
-fn key_index(table_name: &str) -> String {
-    format!("{table_name}_data_key")
-}
-
 /// Create the index on the declared key, column `col{key}` of the _data table, if it is missing.
 ///
 /// It is not UNIQUE: with `OR REPLACE`, SQLite would delete the other row here and leave its vectors in the indexes.
@@ -137,23 +133,42 @@ pub(crate) fn create_key_index(
     table_name: &str,
     key: usize,
 ) -> Result<()> {
-    let index = qualified(schema, &key_index(table_name));
+    if has_key_index(db, schema, table_name, key)? {
+        return Ok(());
+    }
+    // A table that was renamed keeps its index, under the old name
+    let mut index = format!("{table_name}_data_key");
+    let mut taken = db.prepare(&format!(
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE name = ? COLLATE NOCASE)",
+        qualified(schema, "sqlite_master")
+    ))?;
+    let mut number = 1;
+    while taken.query_row([&index], |row| row.get(0))? {
+        number += 1;
+        index = format!("{table_name}_data_key{number}");
+    }
     db.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS {index} ON \"{table_name}_data\" (col{key:02})"
+        "CREATE INDEX {} ON \"{table_name}_data\" (col{key:02})",
+        qualified(schema, &index)
     ))?;
     Ok(())
 }
 
-/// Whether the declared key has its index. Tables of older versions have none.
-pub(crate) fn has_key_index(db: &Connection, schema: &str, table_name: &str) -> Result<bool> {
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM {} WHERE type = 'index' \
-         AND name = ? COLLATE NOCASE AND tbl_name = ? COLLATE NOCASE)",
-        qualified(schema, "sqlite_master")
-    );
+/// Whether the declared key has an index, whatever its name. Tables of older versions have none.
+pub(crate) fn has_key_index(
+    db: &Connection,
+    schema: &str,
+    table_name: &str,
+    key: usize,
+) -> Result<bool> {
     Ok(db.query_row(
-        &sql,
-        [key_index(table_name), format!("{table_name}_data")],
+        "SELECT EXISTS (SELECT 1 FROM pragma_index_list(?1, ?2) AS list, pragma_index_info(list.name, ?2) AS part \
+         WHERE NOT list.partial AND part.seqno = 0 AND part.name = ?3)",
+        [
+            &format!("{table_name}_data"),
+            schema,
+            &format!("col{key:02}"),
+        ],
         |row| row.get(0),
     )?)
 }

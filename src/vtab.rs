@@ -124,10 +124,10 @@ impl Drop for StmtHandleGuard {
 
 /// Register the vec0 virtual table module
 pub fn register_vec0_module(db: &Connection) -> Result<()> {
-    // Use update_module_with_tx to support CREATE/INSERT/UPDATE/DELETE + transactions
+    // CREATE, INSERT, UPDATE, DELETE, transactions and ALTER TABLE ... RENAME TO
     db.create_module(
         "vec0",
-        rusqlite::vtab::update_module_with_tx::<Vec0Tab>(),
+        rusqlite::vtab::update_module_with_tx_and_rename::<Vec0Tab>(),
         None,
     )
     .map_err(Error::Sqlite)?;
@@ -138,7 +138,7 @@ pub fn register_vec0_module(db: &Connection) -> Result<()> {
     if let Some(alias) = option_env!("SQLITE_VEC_MODULE_ALIAS") {
         db.create_module(
             alias,
-            rusqlite::vtab::update_module_with_tx::<Vec0Tab>(),
+            rusqlite::vtab::update_module_with_tx_and_rename::<Vec0Tab>(),
             None,
         )
         .map_err(Error::Sqlite)?;
@@ -733,35 +733,89 @@ impl Vec0Tab {
             self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)?;
         if let Some((_, key)) = self.key {
             shadow::create_key_index(conn, schema, table, key)?;
-            self.key_indexed = shadow::has_key_index(conn, schema, table)?;
+            self.key_indexed = shadow::has_key_index(conn, schema, table, key)?;
         }
         Ok(count)
     }
 
-    /// The tables behind this one that are in its database, with those of older versions.
+    /// The tables behind this one that are in its database.
     fn existing_shadow_tables(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
-        let mut names: Vec<String> = ["data", "info", "chunks", "rowids", "auxiliary"]
-            .map(|part| format!("{}_{part}", self.table_name))
-            .into();
-        for i in 0..16 {
-            for part in ["vector_chunks", "metadatachunks", "metadatatext"] {
-                names.push(format!("{}_{part}{i:02}", self.table_name));
-            }
-        }
+        let mut parts: Vec<String> = ["data", "info"].map(String::from).into();
         for column in &self.columns {
             if matches!(column.col_type, ColumnType::Vector { .. }) {
                 for part in ["nodes", "edges", "meta"] {
-                    names.push(format!("{}_{}_hnsw_{part}", self.table_name, column.name));
+                    parts.push(format!("{}_hnsw_{part}", column.name));
                 }
             }
         }
-        let slots = vec!["?"; names.len()].join(",");
+        let mut tables = self.existing_tables(conn, &parts)?;
+        if !self.has_unified_storage(conn)? {
+            tables.extend(self.chunked_storage(conn)?);
+        }
+        Ok(tables)
+    }
+
+    /// Those of the tables `{table}_{part}` that exist. A virtual table is never storage.
+    fn existing_tables(
+        &self,
+        conn: &Connection,
+        parts: &[String],
+    ) -> rusqlite::Result<Vec<String>> {
+        let slots = vec!["?"; parts.len()].join(",");
+        let names = parts
+            .iter()
+            .map(|part| format!("{}_{part}", self.table_name));
         conn.prepare(&format!(
-            "SELECT name FROM {} WHERE type = 'table' AND name COLLATE NOCASE IN ({slots})",
+            "SELECT name FROM {} WHERE type = 'table' AND rootpage > 0 AND name COLLATE NOCASE IN ({slots})",
             qualified(&self.schema_name, "sqlite_master")
         ))?
         .query_map(rusqlite::params_from_iter(names), |row| row.get(0))?
         .collect()
+    }
+
+    fn has_unified_storage(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        let Some(info) = self.existing_tables(conn, &["info".into()])?.pop() else {
+            return Ok(false);
+        };
+        let marked = conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE key = 'STORAGE_SCHEMA' AND value = 'unified')",
+                qualified(&self.schema_name, &info)
+            ),
+            [],
+            |row| row.get(0),
+        );
+        match marked {
+            // Without these columns it is not marked. The table must still be possible to drop
+            Err(err)
+                if err
+                    .sqlite_error()
+                    .is_some_and(|e| e.extended_code == ffi::SQLITE_ERROR) =>
+            {
+                Ok(false)
+            }
+            marked => marked,
+        }
+    }
+
+    /// The tables of versions before the unified storage. Their names are ordinary ones, such as `docs_chunks`, so they
+    /// only count when the two that such a version always made are there.
+    fn chunked_storage(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        let core = self.existing_tables(conn, &["chunks".into(), "rowids".into()])?;
+        if core.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut parts = vec!["auxiliary".to_string()];
+        for i in 0..16 {
+            for part in ["vector_chunks", "metadatachunks", "metadatatext"] {
+                parts.push(format!("{part}{i:02}"));
+            }
+        }
+        for column in &self.vectors {
+            parts.push(format!("{}_hnsw_levels", column.name));
+        }
+        let others = self.existing_tables(conn, &parts)?;
+        Ok(core.into_iter().chain(others).collect())
     }
 
     fn parse_create_args(args: &[&str]) -> Result<(String, String, Vec<ColumnDef>, IndexType)> {
@@ -1015,10 +1069,13 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             |c: &&ColumnDef| matches!(c.col_type, ColumnType::Metadata | ColumnType::Auxiliary);
         let key = columns.iter().position(|column| column.is_key);
         let key = key.map(|at| (at, columns[..at].iter().filter(stored).count()));
-        let key_indexed = key.is_some() && {
-            // SAFETY: db_handle is valid here; the connection made from it does not own it
-            let conn = unsafe { Connection::from_handle(db_handle)? };
-            shadow::has_key_index(&conn, &schema_name, &table_name)?
+        let key_indexed = match key {
+            Some((_, slot)) => {
+                // SAFETY: db_handle is valid here; the connection made from it does not own it
+                let conn = unsafe { Connection::from_handle(db_handle)? };
+                shadow::has_key_index(&conn, &schema_name, &table_name, slot)?
+            }
+            None => false,
         };
 
         Ok((
@@ -1205,7 +1262,7 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             if let Some((_, key)) = vtab.key {
                 shadow::create_key_index(&conn, &vtab.schema_name, &vtab.table_name, key)?;
                 vtab.key_indexed =
-                    shadow::has_key_index(&conn, &vtab.schema_name, &vtab.table_name)?;
+                    shadow::has_key_index(&conn, &vtab.schema_name, &vtab.table_name, key)?;
             }
         }
 
@@ -1368,6 +1425,23 @@ impl<'vtab> rusqlite::vtab::TransactionVTab<'vtab> for Vec0Tab {
 
     fn rollback(&mut self) -> rusqlite::Result<()> {
         // No-op: SQLite handles rollback via shadow tables automatically
+        Ok(())
+    }
+}
+
+impl<'vtab> rusqlite::vtab::RenameVTab<'vtab> for Vec0Tab {
+    /// Rename the tables behind this one. A table that an older version renamed has none under its name, and gets them
+    /// back when it is renamed back.
+    fn rename(&mut self, new_name: &str) -> rusqlite::Result<()> {
+        let new_name = checked(new_name)?;
+        let conn = self.connection()?;
+        for table in self.existing_shadow_tables(&conn)? {
+            let part = &table[self.table_name.len()..];
+            conn.execute_batch(&format!(
+                "ALTER TABLE {} RENAME TO \"{new_name}{part}\"",
+                qualified(&self.schema_name, &table)
+            ))?;
+        }
         Ok(())
     }
 }
