@@ -124,10 +124,10 @@ impl Drop for StmtHandleGuard {
 
 /// Register the vec0 virtual table module
 pub fn register_vec0_module(db: &Connection) -> Result<()> {
-    // Use update_module_with_tx to support CREATE/INSERT/UPDATE/DELETE + transactions
+    // CREATE, INSERT, UPDATE, DELETE, transactions and ALTER TABLE ... RENAME TO
     db.create_module(
         "vec0",
-        rusqlite::vtab::update_module_with_tx::<Vec0Tab>(),
+        rusqlite::vtab::update_module_with_tx_and_rename::<Vec0Tab>(),
         None,
     )
     .map_err(Error::Sqlite)?;
@@ -138,7 +138,7 @@ pub fn register_vec0_module(db: &Connection) -> Result<()> {
     if let Some(alias) = option_env!("SQLITE_VEC_MODULE_ALIAS") {
         db.create_module(
             alias,
-            rusqlite::vtab::update_module_with_tx::<Vec0Tab>(),
+            rusqlite::vtab::update_module_with_tx_and_rename::<Vec0Tab>(),
             None,
         )
         .map_err(Error::Sqlite)?;
@@ -733,7 +733,7 @@ impl Vec0Tab {
             self.vectors[slot].rebuild(conn, &source, request.m, request.ef_construction)?;
         if let Some((_, key)) = self.key {
             shadow::create_key_index(conn, schema, table, key)?;
-            self.key_indexed = shadow::has_key_index(conn, schema, table)?;
+            self.key_indexed = shadow::has_key_index(conn, schema, table, key)?;
         }
         Ok(count)
     }
@@ -1015,10 +1015,13 @@ unsafe impl<'vtab> VTab<'vtab> for Vec0Tab {
             |c: &&ColumnDef| matches!(c.col_type, ColumnType::Metadata | ColumnType::Auxiliary);
         let key = columns.iter().position(|column| column.is_key);
         let key = key.map(|at| (at, columns[..at].iter().filter(stored).count()));
-        let key_indexed = key.is_some() && {
-            // SAFETY: db_handle is valid here; the connection made from it does not own it
-            let conn = unsafe { Connection::from_handle(db_handle)? };
-            shadow::has_key_index(&conn, &schema_name, &table_name)?
+        let key_indexed = match key {
+            Some((_, slot)) => {
+                // SAFETY: db_handle is valid here; the connection made from it does not own it
+                let conn = unsafe { Connection::from_handle(db_handle)? };
+                shadow::has_key_index(&conn, &schema_name, &table_name, slot)?
+            }
+            None => false,
         };
 
         Ok((
@@ -1205,7 +1208,7 @@ impl<'vtab> CreateVTab<'vtab> for Vec0Tab {
             if let Some((_, key)) = vtab.key {
                 shadow::create_key_index(&conn, &vtab.schema_name, &vtab.table_name, key)?;
                 vtab.key_indexed =
-                    shadow::has_key_index(&conn, &vtab.schema_name, &vtab.table_name)?;
+                    shadow::has_key_index(&conn, &vtab.schema_name, &vtab.table_name, key)?;
             }
         }
 
@@ -1368,6 +1371,23 @@ impl<'vtab> rusqlite::vtab::TransactionVTab<'vtab> for Vec0Tab {
 
     fn rollback(&mut self) -> rusqlite::Result<()> {
         // No-op: SQLite handles rollback via shadow tables automatically
+        Ok(())
+    }
+}
+
+impl<'vtab> rusqlite::vtab::RenameVTab<'vtab> for Vec0Tab {
+    /// Rename the tables behind this one. A table that an older version renamed has none under its name, and gets them
+    /// back when it is renamed back.
+    fn rename(&mut self, new_name: &str) -> rusqlite::Result<()> {
+        let new_name = checked(new_name)?;
+        let conn = self.connection()?;
+        for table in self.existing_shadow_tables(&conn)? {
+            let part = &table[self.table_name.len()..];
+            conn.execute_batch(&format!(
+                "ALTER TABLE {} RENAME TO \"{new_name}{part}\"",
+                qualified(&self.schema_name, &table)
+            ))?;
+        }
         Ok(())
     }
 }
